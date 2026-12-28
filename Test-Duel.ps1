@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
     [switch]$Rendered,
-    [string]$ScreenshotDirectory
+    [string]$ScreenshotDirectory,
+    # A game instance of its own (2 or more), so tests can run side by side.
+    [int]$Instance = 1
 )
 
 $ErrorActionPreference = 'Stop'
@@ -10,6 +12,13 @@ if ($ScreenshotDirectory -and !$Rendered) {
 }
 $launcher = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'launcher\PvP Test.exe')).Path
 $logName = if ($Rendered) { 'game.log' } else { 'game-headless.log' }
+$copy = ''
+if ($Instance -gt 1) {
+    . (Join-Path $PSScriptRoot 'tools\Sweep.ps1')
+    Copy-Consent $Instance -Headless:($logName -like '*headless*')
+    $logName = $logName -replace '\.log$', "-$Instance.log"
+    $copy = "--instance $Instance "
+}
 $log = Join-Path $PSScriptRoot "launcher\.runtime\$logName"
 $settings = @{
     STSPVP_SMOKE = '1'
@@ -47,8 +56,8 @@ try {
         [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
     }
     $started = [DateTime]::UtcNow
-    $options = if ($Rendered) { '--offline -- --windowed --resolution 1280x720 --quit-after 6000' }
-               else { '--headless -- --quit-after 6000' }
+    $options = if ($Rendered) { "--offline $copy-- --windowed --resolution 1280x720 --quit-after 6000" }
+               else { "--headless $copy-- --quit-after 6000" }
     $game = Start-Process -FilePath $launcher -ArgumentList $options -WindowStyle Hidden -Wait -PassThru
     if ($game.ExitCode -ne 0 -or !(Test-Path -LiteralPath $log) -or
         (Get-Item -LiteralPath $log).LastWriteTimeUtc -lt $started) {

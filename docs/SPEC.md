@@ -20,13 +20,13 @@
 Decisions (2026-11-29).
 
 - Two players with the mod play the native Blitz on one seed, each in their own native singleplayer run (3 acts; each act is the fixed path Ancient, Monster, Monster, Shop, Elite, Treasure, Rest, Boss). They build decks independently.
-- Every act's boss is replaced by a duel against the other player with the rules and presentation of PvP. Both enter at full HP (their run's max HP) with everything they built: deck with upgrades and enchantments, relics and potions.
+- Every act's boss is replaced by a duel against the other player with the rules and presentation of PvP. Both enter with the HP the act left them and everything they built: deck with upgrades, enchantments and growth, relics with their counters, and potions. Current and max HP are doubled in act 2 and tripled in act 3, so a run at 60/80 fights its act 3 duel at 180/240 (decided 2026-12-28).
 - Best of three: the first player to win two duels wins the match, so a match ends after act 2 at 2-0; a 1-1 decides in act 3.
 - After a duel both players receive Blitz's normal boss rewards for that act; the winner also gets a bonus relic chest. Then the next act starts normally.
 - Card rewards, Neow's picks, transforms and the merchant offer only cards the duel supports; relic and potion rewards only ones that act in a duel (or relics without a combat effect).
-- Enchantments, relics and potions act in every duel (Quick duels too) through the native game: enchanted cards play natively, admitted relics hear the duel's hooks, potions are used from the native bar as recorded inputs. Relics the duel cannot run show greyed out.
-- After a duel the run keeps what the duel changed: max HP (Feed and similar), the potion belt, The Hunt's card rewards (decided 2026-11-30). Gold needs nothing (Blitz has no use for it).
-- A player who dies in their run skips the rest of that act and enters its duel at half HP. Their next act starts normally, without the rewards they missed.
+- Enchantments, relics and potions act in every duel (Quick duels too) through the native game: enchanted cards play natively, admitted relics hear the duel's hooks, potions are used from the native bar as recorded inputs. The exceptions are Pael's Eye and Ambergris (extra turns), Fur Coat (banned in the native Blitz) and Wuppy (event only); a relic the duel cannot run shows greyed out.
+- After a duel the run keeps what the duel changed: max HP (Feed and similar, not scaled by act), the potion belt, relic counters and used-up relics, cards that grow (Genetic Algorithm), The Hunt's card rewards (decided 2026-11-30). Gold needs nothing (Blitz has no use for it).
+- A player who dies in their run skips the rest of that act and enters its duel at exactly 1 HP in every act (max HP still scales). Their next act starts normally, without the rewards they missed.
 - Lobby: PvP > Host Blitz hosts a PvP lobby whose seed is tagged `STSPVP-BLITZ-`; Join works for both modes. Both pick characters and ready up; both runs start on the lobby seed.
 - Flow at a boss: the run is saved and left for the menu, the player waits for the opponent, both exchange their loadouts, the duel runs in the arena, then the run is reloaded at the boss node and continues with the rewards.
 - Acceptance: two windows over ENet play a Blitz PvP match to its result with bots driving both runs and duels; each duel's checksums agree; the decks in each duel match the runs that built them.

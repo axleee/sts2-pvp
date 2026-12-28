@@ -48,6 +48,6 @@ if (Test-Path -LiteralPath $zip) {
 }
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-Set-Content -LiteralPath "$zip.sha256" -Value "$hash  $name.zip" -Encoding ascii
+Set-Content -LiteralPath "$zip.sha256" -Value "$hash  $name.zip`n" -NoNewline -Encoding ascii
 Write-Output "Release $zip"
 Write-Output "SHA256 $hash"

@@ -22,6 +22,11 @@ internal static partial class NativeDuelExecution
         Action<EffectKind, int> Own, bool HostedOnly);
     private static readonly AsyncLocal<Scope?> active = new();
     private static readonly AsyncLocal<PlayerChoiceContext?> damageContext = new();
+    // One native Damage command: the hit it already queued on the rival. The game computes a hit's
+    // results twice (before and after its BeforeDamageReceived hooks, since v0.115.0); only the
+    // first may queue it.
+    private sealed class DamageCommand { internal DamageResults? Planned; }
+    private static readonly AsyncLocal<DamageCommand?> damageCommand = new();
     [ThreadStatic] private static bool readingDamage;
     [ThreadStatic] private static bool filteringModifiers;
     // A damage hook for a planned hit on the rival: its result is only a
@@ -31,6 +36,8 @@ internal static partial class NativeDuelExecution
     [ThreadStatic] internal static bool DeliveringDamage;
     // A native script ended its owner's turn (Void Form); the duel ends it after the play.
     private static bool endTurnRequested;
+
+    internal static bool EndTurnRequested => endTurnRequested;
 
     internal static bool TakeEndTurnRequest()
     {
@@ -65,22 +72,31 @@ internal static partial class NativeDuelExecution
         Patch(typeof(Hook), nameof(Hook.AfterDamageReceived), nameof(BeginDamageHook), nameof(EndDamageHook));
         harmony.Patch(AccessTools.DeclaredMethod(typeof(RunState), nameof(RunState.IterateHookListeners)),
             postfix: new HarmonyMethod(typeof(NativeDuelExecution), nameof(SelectModifiers)));
+        // Combat hooks (turn starts, card plays, AfterDamageGiven ...) ask the combat state directly.
+        harmony.Patch(AccessTools.DeclaredMethod(typeof(CombatState), nameof(CombatState.IterateHookListeners)),
+            postfix: new HarmonyMethod(typeof(NativeDuelExecution), nameof(SelectCombatListeners)));
         Patch(typeof(PowerModel), nameof(PowerModel.ApplyInternal), nameof(ApplyPower), nameof(EndApplyPower));
         Patch(typeof(PowerModel), nameof(PowerModel.SetAmount), nameof(ChangePower));
         foreach (var temporary in new[] { typeof(TemporaryStrengthPower), typeof(TemporaryDexterityPower),
                      typeof(TemporaryFocusPower), typeof(TemporaryThornsPower) })
             Patch(temporary, nameof(PowerModel.BeforeApplied), nameof(SkipTemporaryStat));
+        Patch(typeof(ShrinkPower), nameof(PowerModel.AfterApplied), nameof(SkipUnapplied));
         Patch(typeof(CreatureCmd), "KillWithoutCheckingWinCondition", nameof(PlanKill));
+        Patch(typeof(CreatureCmd), nameof(CreatureCmd.Kill), nameof(KillInDuel),
+            args: [typeof(IReadOnlyCollection<Creature>), typeof(CardModel), typeof(bool)]);
         Patch(typeof(PlayerCmd), nameof(PlayerCmd.EndTurn), nameof(RequestEndTurn));
     }
 
-    private static void BeginDamage(PlayerChoiceContext __0, out PlayerChoiceContext? __state)
+    private static void BeginDamage(PlayerChoiceContext __0, out (PlayerChoiceContext?, DamageCommand?) __state)
     {
-        __state = damageContext.Value;
-        if (active.Value is not null) damageContext.Value = __0;
+        __state = (damageContext.Value, damageCommand.Value);
+        if (active.Value is null) return;
+        damageContext.Value = __0;
+        damageCommand.Value = new DamageCommand();
     }
 
-    private static void EndDamage(PlayerChoiceContext? __state) => damageContext.Value = __state;
+    private static void EndDamage((PlayerChoiceContext?, DamageCommand?) __state) =>
+        (damageContext.Value, damageCommand.Value) = __state;
 
     private static void BeginPreview(out bool __state)
     {
@@ -112,11 +128,24 @@ internal static partial class NativeDuelExecution
 
     private static void EndDamageHook(bool __state) => forecastDamage = __state;
 
-    private static void SelectModifiers(RunState __instance, ref IEnumerable<AbstractModel> __result)
+    private static void SelectModifiers(RunState __instance, ref IEnumerable<AbstractModel> __result) =>
+        Select(room => room.Run == __instance, ref __result);
+
+    private static void SelectCombatListeners(CombatState __instance, ref IEnumerable<AbstractModel> __result)
+    {
+        // The rival's hooks are off, so the game leaves out its powers: the own arrow lodged in it
+        // must still count this side's hits (three bring it back).
+        if (active.Value is { } scope && scope.Room.State == __instance && !DeliveringDamage)
+            __result = __result.Union(scope.Room.RivalPlayer.Creature.Powers.OfType<ImpaledPower>()
+                .Where(power => power.Applier == scope.Room.LocalPlayer.Creature).ToArray());
+        Select(room => room.State == __instance, ref __result);
+    }
+
+    private static void Select(Func<DuelCombatRoom, bool> ours, ref IEnumerable<AbstractModel> __result)
     {
         // The opponent's public hosted powers are display copies on the rival
         // creature (DuelCreatureDisplay). They never listen to this room's hooks.
-        if ((active.Value?.Room ?? DuelCombatRoom.Current) is { } current && current.Run == __instance)
+        if ((active.Value?.Room ?? DuelCombatRoom.Current) is { } current && ours(current))
         {
             var rival = current.RivalPlayer.Creature;
             __result = __result.Where(model => model is not PowerModel power || power.Owner != rival ||
@@ -126,7 +155,7 @@ internal static partial class NativeDuelExecution
             __result = __result.Where(model => model is not RelicModel relic || relic.Owner != owner ||
                 NativeRelicAdmission.Listens(relic));
         }
-        if (active.Value is not { } scope || scope.Room.Run != __instance)
+        if (active.Value is not { } scope || !ours(scope.Room))
             return;
         // Hosted powers never react to a forecast hit on the rival. Only the
         // damage hook's own listeners: hooks it causes (an arrow dislodged by the
@@ -144,14 +173,14 @@ internal static partial class NativeDuelExecution
         // Powered hooks driven outside the native turn loop reach only hosted
         // powers: duel-modeled mirrors, relics and the rival must not react.
         if (scope.HostedOnly)
-            __result = __result.Where(model => NativePowerHost.IsListener(model, scope.Room)).ToArray();
+            __result = __result.Where(model => model is ImpaledPower || NativePowerHost.IsListener(model, scope.Room)).ToArray();
         else
         {
             // Vigor is shown on the owner but resolved by the duel (NativePlay.Queue).
             __result = __result.Where(model => model is not VigorPower);
             if (filteringModifiers)
                 __result = __result.Where(model => model is not (WeakPower or VulnerablePower or IntangiblePower or ColossusPower or
-                    HangPower));
+                    HangPower or ShrinkPower));
         }
     }
 
@@ -159,6 +188,11 @@ internal static partial class NativeDuelExecution
         ref DamageResults __result)
     {
         if (readingDamage || !IsTarget(__1, __2)) return true;
+        if (damageCommand.Value?.Planned is { } planned)
+        {
+            __result = planned;
+            return false;
+        }
         var scope = active.Value!;
         var source = Source(__4);
         // Osty's hits (Sic 'Em, Reaper Form) are tagged for the clash.
@@ -180,6 +214,8 @@ internal static partial class NativeDuelExecution
         if (hit.Shielded > 0 && scope.Room.OstyActor(false) is { } pet)
             __result.unblockedRedirect = new DamageResult(pet.Entity, __4)
                 { OriginalTarget = __2, IntendedHpLoss = hit.Shielded, UnblockedDamage = hit.Shielded };
+        if (damageCommand.Value is { } command)
+            command.Planned = __result;
         return false;
     }
 
@@ -204,6 +240,9 @@ internal static partial class NativeDuelExecution
     private static bool PreserveRival(ICombatState? __1, DamageResults __2, ref Task __result)
     {
         if (!IsTarget(__1, __2.original?.OriginalTarget)) return true;
+        // The next target of the same command (or the next hit) is a new hit.
+        if (damageCommand.Value is { } command)
+            command.Planned = null;
         __result = Task.CompletedTask;
         return false;
     }
@@ -215,8 +254,36 @@ internal static partial class NativeDuelExecution
         return false;
     }
 
-    private static bool PlanKill(Creature __0, ref Task __result)
+    // The game would end the run once its only player is dead. In a duel only the creatures die:
+    // the clash decides (both sides may be down by then).
+    private static bool KillInDuel(IReadOnlyCollection<Creature> __0, CardModel? __1, bool __2, ref Task __result)
     {
+        if (active.Value is not { } scope || !__0.Any(creature => creature.CombatState == scope.Room.State)) return true;
+        async Task Each()
+        {
+            foreach (var creature in __0.ToArray())
+                await killOne(creature, __1, __2, 0);
+        }
+        __result = Each();
+        return false;
+    }
+
+    private static readonly Func<Creature, CardModel?, bool, int, Task> killOne =
+        AccessTools.MethodDelegate<Func<Creature, CardModel?, bool, int, Task>>(
+            AccessTools.DeclaredMethod(typeof(CreatureCmd), "KillWithoutCheckingWinCondition"));
+
+    private static bool PlanKill(Creature __0, bool __2, ref Task __result)
+    {
+        // The own player, with nothing left to prevent it: at 0 HP, but still in the duel until the
+        // clash (natively its powers, orbs and cards would go at once, before the plays are read back).
+        if (active.Value is { } own && __0 == own.Room.LocalPlayer.Creature &&
+            (__2 || Hook.ShouldDie(own.Room.Run, own.Room.State, __0, out _)))
+        {
+            if (__0.CurrentHp > 0)
+                __0.LoseHpInternal(__0.CurrentHp);
+            __result = Task.CompletedTask;
+            return false;
+        }
         if (!IsTarget(__0.CombatState, __0)) return true;
         var scope = active.Value!;
         // A native lethal preview can also enter Kill after its normal damage

@@ -253,6 +253,7 @@ internal sealed partial class ArenaScreen
         restoreReplayMode = () =>
         {
             GD.Print($"[PvP Test] Opponent's turn applied in {clock.ElapsedMilliseconds} ms");
+            slowestTurnMs = Math.Max(slowestTurnMs, clock.ElapsedMilliseconds);
             prefs.FastMode = speed;
             NGame.Instance?.AudioManager.SetSfxVol(settings.VolumeSfx);
         };
@@ -317,6 +318,8 @@ internal sealed partial class ArenaScreen
     }
 
     internal static double SlowestResolvingFrameMs;
+    // The longest "Resolving…" wait of this session, for the tests.
+    private static long slowestTurnMs;
 
     private void ReportFrames(int round)
     {

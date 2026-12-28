@@ -57,6 +57,14 @@ var tests = new (string Name, Action Test)[]
     ("Draft: 4 common, 2 uncommon, 1 rare offers of 3 from the seed; picks validated into deck cards", DraftOffers),
     ("Blitz: a setup's starting health (half after a run death) is kept within 1..MaxHealth", StartingHealth),
     ("Round bonus: extra draw and energy asked per side as each round begins", RoundBonuses),
+    ("Relics: energy, hand and Block kept between rounds (Ice Cream, Runic Pyramid, Sturdy Clamp, Diamond Diadem)", RetentionRelics),
+    ("Relics: HP loss (Tungsten Rod, Beating Remnant, The Boot) at the clash and in the plan", HealthLossRelics),
+    ("Relics: Fairy in a Bottle, then Lizard Tail, prevent a death once each; no kill reward from it", DeathPrevention),
+    ("Relics: Paper Phrog, Paper Krane, Hand Drill; Shrink takes 30% off attacks from this clash on", AttackRelics),
+    ("Relics: Red Skull follows half HP; Ruined Helmet doubles the first Strength gain", StrengthRelics),
+    ("Relics: Unceasing Top, Fiddle, Gold-Plated Cables, Infused Core; discards and channels are events", CardAndOrbRelics),
+    ("History Course: last round's last Attack is remembered and its dupe joins no pile", LastRoundAttack),
+    ("Blitz: duel health is what the act left, x1, x2, x3 by act; 1 HP after a run death", BlitzHealth),
     ("Enchanted deck order: Imbued starts at the bottom, Perfect Fit tops every reshuffle", EnchantedDeckOrder),
 };
 foreach (var (name, test) in tests)
@@ -397,6 +405,23 @@ void PostClashHooks()
     Equal(77, duel.View(One).Health);
     // The attack and the hook resolve as separate actions.
     Equal(2, clash.Playback!.One.Actions.Count);
+
+    // Each PC runs its own side's hooks first: what a player shows must not depend on it.
+    string Shown(params PlayerSide[] order)
+    {
+        var match = Empty();
+        Close(match);
+        foreach (var side in order)
+            using (var hook = match.BeginNativeHook(side, "Reaper Form", postClash: true))
+            {
+                hook.Queue(new NativeOffense(EffectKind.NonAttackDamage, 4, DamageSource.Other));
+                hook.Queue(new NativeOffense(EffectKind.Doom, 2));
+                Equal(true, hook.Commit(new NativePlayerSnapshot(match.View(side), match.DrawOrder(side).ToArray(),
+                    match.InspectDiscardPile(side), match.InspectExhaustPile(side))).Success);
+            }
+        return string.Join("|", new[] { One, Two }.Select(side => System.Text.Json.JsonSerializer.Serialize(match.PublicView(side))));
+    }
+    Equal(Shown(One, Two), Shown(Two, One));
 }
 
 void CrueltyAndAccelerant()
@@ -609,11 +634,18 @@ void RivalDebuffs()
 
 void TurnMarks()
 {
-    // Dislike You: later arrow attacks this turn deal 50% more; other attacks do not.
+    // Dislike You: the next arrow attack deals 50% more; other attacks do not, nor use it up.
     var arrows = new Duel(Setup("One", 80) with { StartingArrows = 1 }, Setup("Two", 80));
     Play(arrows, One, Card(new CardEffect(EffectKind.DislikeYou, 50), new CardEffect(EffectKind.Attack, 10),
         new CardEffect(EffectKind.Shoot, 10)));
     Equal(55, arrows.View(One).ProjectedOpponentHealth);
+    var waiting = new Duel(Setup("One", 80) with { StartingArrows = 2 }, Setup("Two", 80));
+    Play(waiting, One, Card(new CardEffect(EffectKind.DislikeYou, 50)));
+    Close(waiting);
+    Play(waiting, One, Card(new CardEffect(EffectKind.Shoot, 10)));
+    Equal(65, waiting.View(One).ProjectedOpponentHealth);
+    Play(waiting, One, Card(new CardEffect(EffectKind.Shoot, 10)));
+    Equal(55, waiting.View(One).ProjectedOpponentHealth);
 
     // Conqueror doubles this turn's Sovereign Blade; Sword Sage replays it.
     var blade = Empty();
@@ -1451,6 +1483,245 @@ void RoundBonuses()
     Equal(5, duel.View(One).Hand.Count);
     Equal(3, duel.View(One).Energy);
     Equal(true, asked.Contains((One, 2)) && asked.Contains((Two, 2)));
+}
+
+Duel WithRelics(int health, params string[] relics) =>
+    new(new DuelSetup("One", 80, Array.Empty<DuelCard>()) { Relics = relics, StartingHealth = health }, Setup("Two", 80), 3);
+
+// P2's hits land on P1 at the second clash.
+Duel Struck(int health, string[] relics, params int[] hits)
+{
+    var duel = WithRelics(health, relics);
+    Play(duel, Two, Card(hits.Select(hit => new CardEffect(EffectKind.Attack, hit)).ToArray()));
+    Close(duel);
+    Close(duel);
+    return duel;
+}
+
+void RetentionRelics()
+{
+    var duel = WithRelics(80, DuelRelics.IceCream, DuelRelics.RunicPyramid, DuelRelics.SturdyClamp);
+    duel.AddToHand(One, Attack(6));
+    Play(duel, One, Card(new CardEffect(EffectKind.Block, 25)));
+    var left = duel.View(One).Energy;
+    Close(duel);
+    Equal(3 + left, duel.View(One).Energy);
+    // The kept card plus the played one, reshuffled and drawn.
+    Equal(2, duel.View(One).Hand.Count);
+    Equal(10, duel.View(One).Block);
+    Close(duel);
+    Equal(6 + left, duel.View(One).Energy);
+    Equal(10, duel.View(One).Block);
+
+    var diadem = WithRelics(80, DuelRelics.DiamondDiadem);
+    Equal(20, diadem.View(One).Block);
+    Close(diadem);
+    Equal(20, diadem.View(One).Block);
+    Close(diadem);
+    Equal(0, diadem.View(One).Block);
+}
+
+void HealthLossRelics()
+{
+    Equal(80 - 9 - 0, Struck(80, [DuelRelics.TungstenRod], 10, 1).View(One).Health);
+    Equal(60, Struck(80, [DuelRelics.BeatingRemnant], 15, 15, 15).View(One).Health);
+    var remnant = Struck(80, [DuelRelics.BeatingRemnant], 50);
+    Equal(0, remnant.View(One).HealthLostThisRound);
+    // The cap covers HP the owner spent itself this round.
+    var spent = WithRelics(80, DuelRelics.BeatingRemnant);
+    Play(spent, Two, Card(new CardEffect(EffectKind.Attack, 50)));
+    Close(spent);
+    Play(spent, One, Card(new CardEffect(EffectKind.LoseHealth, 8)));
+    Close(spent);
+    Equal(60, spent.View(One).Health);
+
+    int Booted(int hit, int block, int intangible = 0)
+    {
+        var duel = WithRelics(80, DuelRelics.TheBoot);
+        Play(duel, One, Card(new CardEffect(EffectKind.Attack, hit)));
+        Close(duel);
+        if (block > 0)
+            Play(duel, Two, Card(new CardEffect(EffectKind.Block, block)));
+        if (intangible > 0)
+            Play(duel, Two, Card(new CardEffect(EffectKind.Intangible, intangible)));
+        Close(duel);
+        return 80 - duel.View(Two).Health;
+    }
+    Equal(5, Booted(2, 0));
+    Equal(5, Booted(10, 8));
+    Equal(0, Booted(10, 10));
+    Equal(12, Booted(12, 0));
+    Equal(5, Booted(12, 0, intangible: 1));
+    var planned = WithRelics(80, DuelRelics.TheBoot);
+    Play(planned, One, Card(new CardEffect(EffectKind.Attack, 2)));
+    Equal(75, planned.View(One).ProjectedOpponentHealth);
+}
+
+void DeathPrevention()
+{
+    var both = new Duel(new DuelSetup("One", 80, Array.Empty<DuelCard>())
+        { Relics = [DuelRelics.LizardTail], StartingPotions = ["FIRE_POTION", DuelRelics.FairyInABottle] }, Setup("Two", 80), 3);
+    Play(both, Two, Card(new CardEffect(EffectKind.Attack, 100), new CardEffect(EffectKind.Attack, 30)));
+    Close(both);
+    Close(both);
+    // Fairy: 24 HP; the next hit of the sequence kills again; Lizard Tail: 40.
+    Equal(DuelOutcome.InProgress, both.Outcome);
+    Equal(40, both.View(One).Health);
+    Equal("FIRE_POTION", string.Join(",", both.View(One).Potions));
+    Equal(DuelRelics.LizardTail, string.Join(",", both.View(One).UsedRelics));
+    Play(both, Two, Card(new CardEffect(EffectKind.Attack, 100)));
+    Close(both);
+    Close(both);
+    Equal(DuelOutcome.PlayerTwoWins, both.Outcome);
+
+    var used = new Duel(new DuelSetup("One", 80, Array.Empty<DuelCard>())
+        { Relics = [DuelRelics.LizardTail], UsedRelics = [DuelRelics.LizardTail] }, Setup("Two", 80), 3);
+    Play(used, Two, Card(new CardEffect(EffectKind.Attack, 100)));
+    Close(used);
+    Close(used);
+    Equal(DuelOutcome.PlayerTwoWins, used.Outcome);
+
+    // Doom, Poison and the owner's own HP loss.
+    var doomed = WithRelics(20, DuelRelics.LizardTail);
+    Play(doomed, Two, Card(new CardEffect(EffectKind.Doom, 30)));
+    Close(doomed);
+    Close(doomed);
+    Equal(20, doomed.View(One).Health);
+    Close(doomed);
+    Equal(40, doomed.View(One).Health);
+    Equal(DuelOutcome.InProgress, doomed.Outcome);
+    var self = WithRelics(5, DuelRelics.LizardTail);
+    Play(self, One, Card(new CardEffect(EffectKind.LoseHealth, 9)));
+    Equal(40, self.View(One).Health);
+    Equal(true, self.UnplayableReason(One, 0) is not "This player cannot play cards right now.");
+}
+
+void AttackRelics()
+{
+    // Phrog: 1.75 instead of 1.5.
+    var phrog = WithRelics(80, DuelRelics.PaperPhrog);
+    Play(phrog, One, Card(new CardEffect(EffectKind.Vulnerable, 2), new CardEffect(EffectKind.Attack, 20)));
+    Equal(45, phrog.View(One).ProjectedOpponentHealth);
+    Close(phrog);
+    Equal(35, phrog.View(Two).IncomingDamage);
+    Close(phrog);
+    Equal(45, phrog.View(Two).Health);
+
+    // Krane: Weak attackers deal 60%.
+    var krane = WithRelics(80, DuelRelics.PaperKrane);
+    Play(krane, Two, Card(new CardEffect(EffectKind.Attack, 20)));
+    Close(krane);
+    Play(krane, One, Card(new CardEffect(EffectKind.Weak, 1)));
+    Equal(12, krane.View(One).IncomingDamage);
+    Close(krane);
+    Equal(68, krane.View(One).Health);
+
+    // Hand Drill: the breaking hit leaves the next one at 150%.
+    var drill = WithRelics(80, DuelRelics.HandDrill);
+    Play(drill, One, Card(new CardEffect(EffectKind.Attack, 10), new CardEffect(EffectKind.Attack, 10)));
+    Close(drill);
+    Play(drill, Two, Card(new CardEffect(EffectKind.Block, 5)));
+    Close(drill);
+    Equal(80 - 5 - 15, drill.View(Two).Health);
+    Equal(1, drill.View(Two).Vulnerable);
+
+    var shrunk = Empty();
+    Play(shrunk, Two, Card(new CardEffect(EffectKind.Attack, 10), new CardEffect(EffectKind.NonAttackDamage, 10)));
+    Close(shrunk);
+    Play(shrunk, One, Card(new CardEffect(EffectKind.Shrink, 2)));
+    Equal(17, shrunk.View(One).IncomingDamage);
+    Close(shrunk);
+    Equal(63, shrunk.View(One).Health);
+    Equal(1, shrunk.View(Two).Shrink);
+    Close(shrunk);
+    Equal(0, shrunk.View(Two).Shrink);
+}
+
+void StrengthRelics()
+{
+    var skull = WithRelics(80, DuelRelics.RedSkull);
+    Equal(0, skull.View(One).Strength);
+    Play(skull, One, Card(new CardEffect(EffectKind.LoseHealth, 40)));
+    Equal(3, skull.View(One).Strength);
+    Play(skull, One, Card(new CardEffect(EffectKind.Heal, 1)));
+    Equal(0, skull.View(One).Strength);
+    Equal(3, WithRelics(40, DuelRelics.RedSkull).View(One).Strength);
+    Equal(3, Struck(60, [DuelRelics.RedSkull], 20).View(One).Strength);
+
+    var helmet = WithRelics(80, DuelRelics.RuinedHelmet);
+    Play(helmet, One, Card(new CardEffect(EffectKind.Strength, 2)));
+    Equal(4, helmet.View(One).Strength);
+    Play(helmet, One, Card(new CardEffect(EffectKind.Strength, 2)));
+    Equal(6, helmet.View(One).Strength);
+    // A temporary gain: only the plain amount leaves at the turn's end.
+    var flex = WithRelics(80, DuelRelics.RuinedHelmet);
+    Play(flex, One, Card(new CardEffect(EffectKind.TemporaryStrength, 2)));
+    Equal(4, flex.View(One).Strength);
+    Close(flex);
+    Equal(2, flex.View(One).Strength);
+}
+
+void CardAndOrbRelics()
+{
+    var deck = Enumerable.Range(0, 12).Select(_ => Attack(1)).ToArray();
+    Duel Dealt(params string[] relics) => new(new DuelSetup("One", 80, deck, CardsPerTurn: 1) { Relics = relics }, Setup("Two", 80), 3);
+    var top = Dealt(DuelRelics.UnceasingTop);
+    top.SetResourcesForTesting(One, 9, 0);
+    Equal(true, top.Play(One, 0).Success);
+    Equal(1, top.View(One).Hand.Count);
+    var stopped = Dealt(DuelRelics.UnceasingTop, DuelRelics.Fiddle);
+    Equal(true, stopped.Play(One, 0).Success);
+    Equal(0, stopped.View(One).Hand.Count);
+
+    var discards = Empty();
+    discards.AddToHand(One, Attack(1));
+    Play(discards, One, Card(new CardEffect(EffectKind.Discard, 1)));
+    Equal(true, discards.Discard(One, 0).Success);
+    Equal(1, discards.TakeEvents(One).Count(item => item.Kind == DuelEventKind.Discarded));
+    discards.AddToHand(One, Attack(1));
+    Close(discards);
+    Equal(0, discards.TakeEvents(One).Count(item => item.Kind == DuelEventKind.Discarded));
+
+    var orbs = new Duel(new DuelSetup("One", 80, Array.Empty<DuelCard>())
+        { StartingOrbSlots = 3, Relics = [DuelRelics.GoldPlatedCables, DuelRelics.InfusedCore] }, Setup("Two", 80), 3);
+    Play(orbs, One, Card(new CardEffect(EffectKind.ChannelLightning, 2)));
+    Equal(2, orbs.TakeEvents(One).Count(item => item is { Kind: DuelEventKind.OrbChanneled, Name: "Lightning" }));
+    Close(orbs);
+    Equal("4,4,4", string.Join(",", orbs.View(Two).IncomingHits));
+    Play(orbs, One, Card(new CardEffect(EffectKind.Evoke, 1)));
+    Equal(9, orbs.View(One).PlannedDamage);
+}
+
+void LastRoundAttack()
+{
+    var duel = Empty();
+    var strike = new DuelCard("STRIKE", "Strike", 1, new CardEffect(EffectKind.Attack, 6)) { IsAttack = true };
+    Play(duel, One, strike);
+    Play(duel, One, Card(new CardEffect(EffectKind.Block, 5)));
+    Equal(true, duel.LastRoundAttack(One) is null);
+    Close(duel);
+    var last = duel.LastRoundAttack(One)!;
+    Equal("STRIKE", last.Id);
+    var energy = duel.View(One).Energy;
+    var discarded = duel.View(One).DiscardCount;
+    Equal(true, duel.PlayDupe(One, last).Success);
+    Equal(energy, duel.View(One).Energy);
+    Equal(6, duel.View(One).PlannedDamage);
+    Equal(discarded, duel.View(One).DiscardCount);
+    Close(duel);
+    // The dupe does not repeat itself.
+    Equal(true, duel.LastRoundAttack(One) is null);
+}
+
+void BlitzHealth()
+{
+    Equal((60, 80), BlitzRules.DuelHealth(60, 80, 0, died: false));
+    Equal((120, 160), BlitzRules.DuelHealth(60, 80, 1, died: false));
+    Equal((180, 240), BlitzRules.DuelHealth(60, 80, 2, died: false));
+    Equal((1, 80), BlitzRules.DuelHealth(0, 80, 0, died: true));
+    Equal((1, 240), BlitzRules.DuelHealth(0, 80, 2, died: true));
+    Equal((1, 240), BlitzRules.DuelHealth(60, 80, 2, died: true));
+    Equal((1, 80), BlitzRules.DuelHealth(0, 80, 0, died: false));
 }
 
 void EnchantedDeckOrder()

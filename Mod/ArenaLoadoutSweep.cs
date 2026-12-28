@@ -43,7 +43,7 @@ internal sealed partial class ArenaScreen
                     .OrderBy(model => model.Id.Entry, StringComparer.Ordinal)
                     .Select(model => ("potion", model.Id.Entry,
                         (Func<ArenaScreen, SweepRow, Task>)((session, row) => SweepPotion(session, library, model, row)))));
-            items = items.Where(item => only is null || only.Contains(item.Id)).ToList();
+            items = Shard(items.Where(item => only is null || only.Contains(item.Id))).ToList();
             relicBaselines.Clear();
             var ironclad = Character(library, "IRONCLAD");
             var session = Open(parent, ironclad, Character(library, "SILENT"), cards: library)
@@ -135,9 +135,9 @@ internal sealed partial class ArenaScreen
 
     // Starts a duel from the loadout and waits for its first turn-start hooks.
     private static async Task<(Duel Duel, PlayerSide Me)> StartLoadoutDuel(ArenaScreen session, CardLibrary library,
-        CharacterModel character, BlitzLoadout loadout)
+        CharacterModel character, BlitzLoadout loadout, string rival = "SILENT")
     {
-        await session.Restart(character, Character(library, character.Id.Entry == "SILENT" ? "IRONCLAD" : "SILENT"),
+        await session.Restart(character, Character(library, rival == character.Id.Entry ? "IRONCLAD" : rival),
             firstRun: loadout);
         var arena = session.screen;
         await Frames(arena, 3);
@@ -222,7 +222,7 @@ internal sealed partial class ArenaScreen
         var (duel, me) = await StartLoadoutDuel(session, library, character, SweepLoadout(character, deck, [.. starters, id]));
         var room = session.combatRoom!;
         var native = room.LocalPlayer.Relics.FirstOrDefault(model => model.Id.Entry == id);
-        if (native is null || !NativeRelicAdmission.Listens(native))
+        if (native is null || !NativeRelicAdmission.Listens(native) && !DuelRelics.Resolved.Contains(id))
         {
             row.Fail("the relic is not in the duel's native room, or does not listen");
             return;
@@ -260,6 +260,8 @@ internal sealed partial class ArenaScreen
         if (native.Status == MegaCrit.Sts2.Core.Entities.Relics.RelicStatus.Disabled && row.Status == "PASS" &&
             native.GetType().GetProperty("Status")?.DeclaringType == typeof(RelicModel))
             row.Stats += "; shows disabled now (used up?)";
+        if (row.Status != "FAIL")
+            await RunRelicChecks(session, library, id, row);
     }
 
     private static async Task SweepPotion(ArenaScreen session, CardLibrary library, PotionModel potion, SweepRow row)
@@ -269,6 +271,12 @@ internal sealed partial class ArenaScreen
         {
             row.Status = "SKIP";
             row.Detail = "not usable in duels: " + gap;
+            return;
+        }
+        if (NativePotionAdmission.IsAutomatic(potion))
+        {
+            row.Followup = "automatic";
+            await RunRelicChecks(session, library, id, row);
             return;
         }
         var character = library.Characters.FirstOrDefault(model => model.PotionPool.AllPotions.Any(other => other.Id == potion.Id))
@@ -340,6 +348,8 @@ internal sealed partial class ArenaScreen
             row.Fail($"the rounds did not advance (round {duel.Round})");
         var rivalFinal = duel.View(Other(me));
         row.Stats += $"; rival hp {rivalBefore.Health}->{rivalFinal.Health}";
+        if (row.Status != "FAIL")
+            await RunRelicChecks(session, library, id, row);
     }
 
     private static int Sum(DuelCard card, EffectKind kind) =>

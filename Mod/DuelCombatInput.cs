@@ -9,6 +9,7 @@ using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.UI;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
+using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Models;
@@ -24,6 +25,11 @@ using StsPvp.Combat;
 
 namespace StsPvp;
 
+// Manual: a click or a replayed input, behind the arena's input gate. Free: an auto-play that
+// spends nothing. Direct: spends (or discards) like a manual one but belongs to something already
+// accepted, so no gate applies: a recorded hand choice, Whispering Earring's plays.
+internal enum PlayMode { Manual, Free, Direct }
+
 // Only the final, validated play crosses into the duel rules. The game owns
 // hand layout, hover, drag, targeting, card selection and pile inspection.
 internal sealed class DuelCombatInput : IDisposable
@@ -37,11 +43,11 @@ internal sealed class DuelCombatInput : IDisposable
     private readonly PlayerCombatState piles;
     private readonly ICombatState state;
     private readonly CardLibrary library;
-    // (hand index, auto-play): an auto-play is free and skips the input gate.
-    private readonly Func<int, bool, PlayResult?> play;
+    // Resolves the hand card at an index in the duel.
+    private readonly Func<int, PlayMode, PlayResult?> play;
     private readonly Action<PlayResult> nativeCompleted;
     private readonly NativeDuelPopups popups;
-    private readonly List<NCard> exhausting = [];
+    private readonly List<(NCard Face, CardModel Card)> exhausting = [];
     private readonly Action endTurn;
     private readonly Func<bool> canInput;
     // Online, after this PC readied: null = the normal End Turn; otherwise whether End Turn
@@ -56,7 +62,7 @@ internal sealed class DuelCombatInput : IDisposable
     internal bool PlayingNative { get; private set; }
 
     internal DuelCombatInput(NCombatRoom room, Player local, CardLibrary library,
-        Func<int, bool, PlayResult?> play, Action endTurn, Func<bool> canInput, Action<PlayResult> nativeCompleted,
+        Func<int, PlayMode, PlayResult?> play, Action endTurn, Func<bool> canInput, Action<PlayResult> nativeCompleted,
         Func<bool?>? endTurnHold = null)
     {
         this.endTurnHold = endTurnHold ?? (() => null);
@@ -88,12 +94,22 @@ internal sealed class DuelCombatInput : IDisposable
         Prefix(AccessTools.DeclaredMethod(typeof(NPotionPopup), "OnDiscardButtonPressed"), nameof(KeepDuelPotion));
         harmony.Patch(AccessTools.DeclaredMethod(typeof(NPotionPopup), "RefreshButtons"),
             postfix: new HarmonyMethod(typeof(DuelCombatInput), nameof(NoDuelDiscard)));
+        foreach (var name in new[] { nameof(HandPosHelper.GetPosition), nameof(HandPosHelper.GetAngle) })
+            Prefix(AccessTools.DeclaredMethod(typeof(HandPosHelper), name), nameof(FitHand));
     }
 
     private static readonly AccessTools.FieldRef<NPotionPopup, NPotionPopupButton> DiscardButton =
         AccessTools.FieldRefAccess<NPotionPopup, NPotionPopupButton>("_discardButton");
 
     private static bool InDuel => DuelCombatRoom.Current is not null;
+
+    // An auto-played card (Imbued, Mayhem) passes through the hand, so with a full one it is the
+    // eleventh card for a moment. The native layout knows ten places and throws past them.
+    private static void FitHand(ref int handSize, ref int cardIndex)
+    {
+        handSize = Math.Min(handSize, 10);
+        cardIndex = Math.Min(cardIndex, handSize - 1);
+    }
 
     private static bool KeepDuelPotion() => !InDuel;
 
@@ -128,6 +144,8 @@ internal sealed class DuelCombatInput : IDisposable
     {
         var slot = SlotOf(potion);
         if (match is null || !AcceptsInput || dispatching is not null || PlayingNative || usingPotion || slot < 0)
+            return false;
+        if (NativePotionAdmission.IsAutomatic(potion))
             return false;
         if (NativePotionAdmission.Gap(potion) is { } gap)
         {
@@ -169,11 +187,12 @@ internal sealed class DuelCombatInput : IDisposable
             var stage = DuelCombatRoom.Current!;
             await NativePowerHost.Events(duel, side, stage, library);
             NativePlanningSnapshot.PrepareVitals(duel, side, stage);
-            using var transaction = duel.BeginNativeHook(side, potion.Title.GetFormattedText());
+            using var transaction = duel.BeginNativeHook(side, potion.Title.GetFormattedText(), potion: true);
             await NativeDuelExecution.Run(duel, stage, transaction.Queue, transaction.ApplyOwn,
                 () => potion.OnUseWrapper(new BlockingPlayerChoiceContext(), target));
             result = transaction.Commit(NativePlanningSnapshot.Read(duel, side, stage, library));
             GD.Print($"[PvP Test] Potion {potion.Id.Entry} used: {result.Events.Count} events");
+            result = await HearEvents(duel, stage, result);
         }
         catch (Exception error)
         {
@@ -186,6 +205,17 @@ internal sealed class DuelCombatInput : IDisposable
             PlayingNative = false;
         }
         return result;
+    }
+
+    // What a committed native play or choice left to hear (a card drawn by Unceasing Top, a discard):
+    // the piles show it first, then the listeners react.
+    private async Task<PlayResult> HearEvents(Duel duel, DuelCombatRoom stage, PlayResult result)
+    {
+        if (!result.Success || active != this || match != duel || duel.Outcome != DuelOutcome.InProgress)
+            return result;
+        dispatching = null;
+        Sync(duel, side);
+        return await NativePowerHost.Events(duel, side, stage, library) is { Success: false } failed ? failed : result;
     }
 
     // Hooks an effect-path play fired (they may still ask for a choice). No further input is
@@ -341,7 +371,7 @@ internal sealed class DuelCombatInput : IDisposable
             _ = ReportNative(CommitWithHostedHooks(card, spec, target, stage));
             return true;
         }
-        return CommitEffect(card, index, target, exhaust, autoPlay: false) is { Success: true };
+        return CommitEffect(card, index, target, exhaust, PlayMode.Manual) is { Success: true };
     }
 
     private async Task ReportNative(Task<PlayResult?> commit)
@@ -355,10 +385,11 @@ internal sealed class DuelCombatInput : IDisposable
 
     /// <summary>
     /// Auto-plays a card in hand (Mayhem, Simpleton, Stampede) through the same
-    /// path a manual play takes at this moment, free like a native auto-play.
+    /// path a manual play takes at this moment, free like a native auto-play
+    /// (<paramref name="spend"/>: it pays its cost first, Whispering Earring).
     /// A card the duel cannot play goes to the discard pile unplayed, as natively.
     /// </summary>
-    internal async Task<PlayResult?> AutoPlay(CardModel card)
+    internal async Task<PlayResult?> AutoPlay(CardModel card, bool spend = false)
     {
         var index = IndexOf(card);
         if (match is not { } duel || view is null || index < 0 || index >= view.Hand.Count || dispatching is not null)
@@ -366,7 +397,8 @@ internal sealed class DuelCombatInput : IDisposable
         var spec = view.Hand[index];
         var target = card.TargetType == TargetType.AnyEnemy ? state.Enemies.FirstOrDefault(enemy => enemy.IsPlayer) : null;
         if (!spec.IsSupported || spec.Unplayable || card.Keywords.Contains(CardKeyword.Unplayable) ||
-            !PlaysNatively(spec) && duel.UnplayableReason(side, index, free: true) is not null)
+            !Hook.ShouldPlay(state, card, out _, AutoPlayType.Default) ||
+            !PlaysNatively(spec) && duel.UnplayableReason(side, index, free: !spend) is not null)
         {
             if (!duel.MoveUnplayed(side, index))
                 return null;
@@ -375,34 +407,102 @@ internal sealed class DuelCombatInput : IDisposable
             return new PlayResult(true, $"{spec.Name} could not be played.", []);
         }
         PlayResult? result;
+        var mode = spend ? PlayMode.Direct : PlayMode.Free;
         if (PlaysNatively(spec))
         {
             PlayingNative = true;
             dispatching = card;
-            result = await CommitNative(card, spec, target, autoPlay: true);
+            result = await CommitNative(card, spec, target, autoPlay: true, spend: spend);
         }
         else if (DuelCombatRoom.Current is { } stage &&
                  (NativePowerHost.ReactsToCardPlays(stage) || NativePowerHost.ObservesEvents(stage)))
         {
             PlayingNative = true;
             dispatching = card;
-            result = await CommitWithHostedHooks(card, spec, target, stage, autoPlay: true);
+            result = await CommitWithHostedHooks(card, spec, target, stage, mode);
         }
         else
-            result = CommitEffect(card, index, target, spec.Exhaust, autoPlay: true);
+            result = CommitEffect(card, index, target, spec.Exhaust, mode);
         if (active == this && match is not null)
             Sync(match, side);
         return result;
     }
 
+    /// <summary>The first hand card its player could play now, and pay for (Whispering Earring), or null.</summary>
+    internal CardModel? FirstPlayable()
+    {
+        var cards = piles.Hand.Cards;
+        for (var index = 0; index < cards.Count && index < view?.Hand.Count; index++)
+            if (cards[index].CanPlay(out _, out _) && WillCommit(cards[index], index))
+                return cards[index];
+        return null;
+    }
+
+    /// <summary>
+    /// Auto-plays a duplicate of a card played earlier (History Course): free, and in no pile
+    /// afterwards.
+    /// </summary>
+    internal async Task<PlayResult?> PlayDupe(DuelCard spec)
+    {
+        if (match is not { } duel || view is null || dispatching is not null || DuelCombatRoom.Current is not { } stage ||
+            NativeDuelPiles.For(duel).Find(spec.InstanceId) is not { } played)
+            return null;
+        var dupe = played.CreateDupe(local);
+        if (!Hook.ShouldPlay(state, dupe, out _, AutoPlayType.Default))
+        {
+            state.RemoveCard(dupe);
+            return new PlayResult(true, $"{spec.Name} could not be played.", []);
+        }
+        var target = dupe.TargetType == TargetType.AnyEnemy ? state.Enemies.FirstOrDefault(enemy => enemy.IsPlayer) : null;
+        PlayResult? result;
+        PlayingNative = true;
+        if (PlaysNatively(spec) || spec.NativeCapable)
+        {
+            dispatching = dupe;
+            result = await CommitNative(dupe, spec, target, autoPlay: true, dupe: true);
+        }
+        else
+        {
+            // A card only the duel resolves (Sovereign Blade): its hooks fire around it.
+            try
+            {
+                var cardPlay = new CardPlay
+                {
+                    Card = dupe, Player = local, Target = target, ResultPile = PileType.None,
+                    Resources = new ResourceInfo { EnergySpent = 0, EnergyValue = spec.Cost, StarsSpent = 0, StarValue = spec.StarCost },
+                    IsAutoPlay = true, PlayIndex = 0, PlayCount = 1
+                };
+                result = await NativePowerHost.CardPlayed(duel, side, stage, library, cardPlay, before: true);
+                if (result is not { Success: false })
+                {
+                    Sync(duel, side);
+                    result = duel.PlayDupe(side, spec);
+                    CombatManager.Instance.History.CardPlayStarted(state, cardPlay);
+                    CombatManager.Instance.History.CardPlayFinished(state, cardPlay);
+                    result = await HearEvents(duel, stage, result);
+                    if (result.Success)
+                        result = await NativePowerHost.CardPlayed(duel, side, stage, library, cardPlay, before: false) ?? result;
+                }
+                state.RemoveCard(dupe);
+            }
+            finally
+            {
+                PlayingNative = false;
+            }
+        }
+        if (active == this && match == duel)
+            Sync(duel, side);
+        return result;
+    }
+
     // An effect-path card with no hosted listener: the duel resolves it and
     // the native card only animates to its pile.
-    private PlayResult? CommitEffect(CardModel card, int index, Creature? target, bool exhaust, bool autoPlay)
+    private PlayResult? CommitEffect(CardModel card, int index, Creature? target, bool exhaust, PlayMode mode)
     {
         dispatching = card;
         try
         {
-            var played = play(index, autoPlay);
+            var played = play(index, mode);
             if (played?.Success != true)
                 return played;
             // The normal command's animation helper uses the original holder
@@ -425,7 +525,8 @@ internal sealed class DuelCombatInput : IDisposable
         }
     }
 
-    private async Task<PlayResult?> CommitNative(CardModel card, DuelCard spec, Creature? target, bool autoPlay = false)
+    private async Task<PlayResult?> CommitNative(CardModel card, DuelCard spec, Creature? target, bool autoPlay = false,
+        bool spend = false, bool dupe = false)
     {
         PlayResult result;
         try
@@ -436,15 +537,21 @@ internal sealed class DuelCombatInput : IDisposable
             // play; a failed hook is reported through NativePowerHost.Failures.
             await NativePowerHost.Events(duel, side, stage, library);
             NativePlanningSnapshot.PrepareVitals(duel, side, stage);
-            using var transaction = duel.BeginNativePlay(side, spec);
+            using var transaction = duel.BeginNativePlay(side, spec, dupe);
             await NativeDuelExecution.Run(duel, stage, transaction.Queue, transaction.ApplyOwn, async () =>
             {
                 ResourceInfo resources;
                 if (autoPlay)
                 {
                     // As CardCmd.AutoPlay: nothing is spent; X is the current amount.
-                    if (card.EnergyCost.CostsX)
+                    if (spend)
+                        await card.SpendResources();
+                    else if (card.EnergyCost.CostsX)
                         card.EnergyCost.CapturedXValue = piles.Energy;
+                    if (!spend)
+                        card.LastStarsSpent = card.HasStarCostX ? piles.Stars : Math.Max(0, card.GetStarCostWithModifiers());
+                    if (card.Pile is null)
+                        await CardPileCmd.Add(card, PileType.Play);
                     resources = new ResourceInfo { EnergySpent = 0, EnergyValue = card.EnergyCost.GetAmountToSpend(),
                         StarsSpent = 0, StarValue = Math.Max(0, card.GetStarCostWithModifiers()) };
                 }
@@ -459,6 +566,7 @@ internal sealed class DuelCombatInput : IDisposable
                     transaction.AddKillReward(reward.Reward, reward.Amount);
             });
             result = transaction.Commit(NativePlanningSnapshot.Read(duel, side, stage, library));
+            result = await HearEvents(duel, stage, result);
         }
         catch (Exception error)
         {
@@ -477,8 +585,9 @@ internal sealed class DuelCombatInput : IDisposable
     // native BeforeCardPlayed / AfterCardPlayed in their own hook transactions,
     // and the play enters the native combat history they may count.
     private async Task<PlayResult?> CommitWithHostedHooks(CardModel card, DuelCard spec, Creature? target,
-        DuelCombatRoom stage, bool autoPlay = false)
+        DuelCombatRoom stage, PlayMode mode = PlayMode.Manual)
     {
+        var autoPlay = mode != PlayMode.Manual;
         PlayResult? result = null;
         var duel = match!;
         var cardPlay = new CardPlay
@@ -507,7 +616,7 @@ internal sealed class DuelCombatInput : IDisposable
             // ArenaScreen.Play refuses input while a native play is marked.
             PlayingNative = false;
             dispatching = card;
-            var played = play(index, autoPlay);
+            var played = play(index, mode);
             PlayingNative = true;
             if (played?.Success != true)
                 return played;
@@ -556,13 +665,17 @@ internal sealed class DuelCombatInput : IDisposable
         if (exhaustFace is not null && animation is not null)
         {
             exhausting.RemoveAll(FinishedExhaust);
-            exhausting.Add(exhaustFace);
+            exhausting.Add((exhaustFace, card));
         }
         animation?.Play();
     }
 
-    private static bool FinishedExhaust(NCard face) =>
-        !GodotObject.IsInstanceValid(face) || face.IsQueuedForDeletion() || !face.IsInsideTree();
+    // A released face goes back to the game's pool and can return at once as another card, or as the
+    // same card back in the hand. It is then no longer this animation's: waiting for it stalled the
+    // handoff, and releasing it took a live card's face away.
+    private bool FinishedExhaust((NCard Face, CardModel Card) entry) =>
+        !GodotObject.IsInstanceValid(entry.Face) || entry.Face.IsQueuedForDeletion() || !entry.Face.IsInsideTree() ||
+        entry.Face.Model != entry.Card || !piles.ExhaustPile.Cards.Contains(entry.Card);
 
     // The native exhaust animation releases its card after its anticipation
     // particles finish. Destroying the room earlier interrupts that callback.
@@ -570,12 +683,15 @@ internal sealed class DuelCombatInput : IDisposable
     {
         // Bounded: a face whose animation never releases it must not stall the handoff.
         var deadline = Time.GetTicksMsec() + 3000;
-        while (active == this && exhausting.Any(face => !FinishedExhaust(face)))
+        while (active == this && exhausting.Any(entry => !FinishedExhaust(entry)))
         {
             if (Time.GetTicksMsec() > deadline)
             {
-                var stuck = exhausting.Where(face => !FinishedExhaust(face)).ToArray();
-                GD.PushWarning($"[PvP Test] Exhaust animation did not release {string.Join(", ", stuck.Select(face => face.Model?.Id.Entry ?? "?"))}; releasing it.");
+                var stuck = exhausting.Where(entry => !FinishedExhaust(entry)).Select(entry => entry.Face).ToArray();
+                var names = string.Join(", ", stuck.Select(face => face.Model?.Id.Entry ?? "?"));
+                GD.PushWarning($"[PvP Test] Exhaust animation did not release {names}; releasing it.");
+                // The tests fail on it: a three-second stall is otherwise easy to miss.
+                NativePowerHost.Failures.Add($"exhaust animation stalled the handoff: {names}");
                 // Return the face to its pool before the room is freed: a pooled card freed
                 // with the room would later be handed out disposed (NodePool.Get).
                 foreach (var face in stuck)
@@ -642,6 +758,8 @@ internal sealed class DuelCombatInput : IDisposable
         if (dispatching is not null)
             return;
         view = duel.View(perspective);
+        if (DuelCombatRoom.Current is { } stage && stage.LocalPlayer == local)
+            NativePlanningSnapshot.SyncUsed(view, stage);
         piles.Energy = view.Energy;
         piles.Stars = view.Stars;
         SyncPile(piles.DrawPile, duel.DrawOrder(side).Reverse().ToArray());
@@ -658,10 +776,12 @@ internal sealed class DuelCombatInput : IDisposable
             if (index >= 0)
                 holder.TooltipText = view.Hand[index].UnsupportedReason ?? "";
         }
+        // Also between mounts: the room open at a clash hears it in the new round, where the last
+        // turn's plays (its melodies) no longer count.
+        while (piles.TurnNumber < duel.Round)
+            piles.IncrementTurnNumber();
         if (!initialized)
         {
-            while (piles.TurnNumber < duel.Round)
-                piles.IncrementTurnNumber();
             BeginTurn(room.Ui.EndTurnButton, (CombatState)state);
             initialized = true;
         }
@@ -766,7 +886,8 @@ internal sealed class DuelCombatInput : IDisposable
                     continue;
                 }
                 var exhaust = match!.View(side).Hand[index].Exhaust;
-                var result = play(index, false);
+                // Recorded already: it applies even while a turn is starting (an auto-played card's discard).
+                var result = play(index, PlayMode.Direct);
                 if (result?.Success != true)
                     GD.PushWarning($"[PvP Test] Hand choice of {card.Id.Entry} refused: {result?.Message ?? "input closed"} " +
                         $"({inputState?.Invoke() ?? ""})");
@@ -776,6 +897,18 @@ internal sealed class DuelCombatInput : IDisposable
                     _ = card.OnEnqueuePlayVfx(card.TargetType == TargetType.AnyEnemy
                         ? state.Enemies.FirstOrDefault(enemy => enemy.IsPlayer) : null);
                 MoveFromHand(card, result.Autoplayed && exhaust ? piles.ExhaustPile : piles.DiscardPile);
+            }
+            // Discards are heard once all are made (Tingsha, Tough Bandages).
+            if (!grantSly && DuelCombatRoom.Current is { } current && match is { } duel)
+            {
+                dispatching = null;
+                Sync(duel, side);
+                PlayingNative = true;
+                PlayResult? heard;
+                try { heard = await NativePowerHost.Events(duel, side, current, library); }
+                finally { PlayingNative = false; }
+                if (active == this && match == duel && heard is not null)
+                    nativeCompleted(heard);
             }
         }
         catch (OperationCanceledException) { }

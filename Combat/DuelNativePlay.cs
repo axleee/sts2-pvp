@@ -11,12 +11,13 @@ public sealed partial class Duel
     /// <summary>A native play or hook transaction is in progress (no other input until it commits).</summary>
     public bool NativeTransactionOpen => nativePlay is not null;
 
-    public NativePlay BeginNativePlay(PlayerSide side, DuelCard card)
+    /// <param name="dupe">The card is a duplicate: it is in no pile, and is not the turn's last Attack.</param>
+    public NativePlay BeginNativePlay(PlayerSide side, DuelCard card, bool dupe = false)
     {
         var owner = Side(side);
         if (nativePlay is not null || !CanAct(owner))
             throw new InvalidOperationException("Another play is active or this player cannot act.");
-        nativePlay = new NativePlay(this, side, card, hook: false);
+        nativePlay = new NativePlay(this, side, card, hook: false, dupe: dupe);
         return nativePlay;
     }
 
@@ -28,12 +29,13 @@ public sealed partial class Duel
     /// commits its offense to the announced sequence instead: it lands at the
     /// next clash and the opponent sees it coming this round.
     /// </summary>
-    public NativePlay BeginNativeHook(PlayerSide side, string label, bool postClash = false)
+    /// <param name="potion">A potion's use: like a card play, one that leaves the hand empty refills it (Unceasing Top).</param>
+    public NativePlay BeginNativeHook(PlayerSide side, string label, bool postClash = false, bool potion = false)
     {
         var owner = Side(side);
         if (!CanHook(owner))
             throw new InvalidOperationException("Another play is active or this player cannot act.");
-        nativePlay = new NativePlay(this, side, new DuelCard("NATIVE_POWER", label, 0), hook: true, postClash);
+        nativePlay = new NativePlay(this, side, new DuelCard("NATIVE_POWER", label, 0), hook: true, postClash, refills: potion);
         return nativePlay;
     }
 
@@ -50,16 +52,19 @@ public sealed partial class Duel
         // Oblivion and Strangle marks when the card began (it does not trigger its own).
         private readonly int startOblivion, startStrangle;
         private readonly List<CombatEvent> events = new();
-        private readonly bool hook, postClash;
+        private readonly bool hook, postClash, refills, dupe;
         private bool finished;
 
-        internal NativePlay(Duel duel, PlayerSide side, DuelCard card, bool hook, bool postClash = false)
+        internal NativePlay(Duel duel, PlayerSide side, DuelCard card, bool hook, bool postClash = false,
+            bool refills = false, bool dupe = false)
         {
             this.duel = duel;
             owner = duel.Side(side);
             this.card = card;
             this.hook = hook;
             this.postClash = postClash;
+            this.refills = refills || !hook;
+            this.dupe = dupe;
             working = owner.CopyForNativePlanning();
             firstOffense = working.Planned.Count;
             startStrength = owner.Strength + owner.TempStrength - owner.StrengthDown;
@@ -120,7 +125,8 @@ public sealed partial class Duel
             {
                 if (effect.Kind is not (EffectKind.Weak or EffectKind.StrengthDown or EffectKind.TemporaryStrengthDown or
                     EffectKind.OpponentStrength or EffectKind.SicEm or EffectKind.Debilitate or EffectKind.Hang or
-                    EffectKind.Vulnerable or EffectKind.Poison or EffectKind.Doom or EffectKind.ForcePoisonTick))
+                    EffectKind.Vulnerable or EffectKind.Poison or EffectKind.Doom or EffectKind.ForcePoisonTick or
+                    EffectKind.Shrink))
                     throw new ArgumentException("This effect must resolve on the native owner.", nameof(effect));
                 var before = events.Count;
                 duel.ApplyEffect(working, card, new CardEffect(effect.Kind, effect.Amount), events);
@@ -181,6 +187,7 @@ public sealed partial class Duel
                 duel.AfterCardPlayedMarks(working, startOblivion, startStrangle, events);
                 TagOffenses();
             }
+            SpendDislikeYou(working);
             if (state.Health < 0 || state.Health > state.MaxHealth || state.Energy < 0 || state.Stars < 0)
                 throw new ArgumentException("Invalid native owner resources.", nameof(snapshot));
             var orbs = state.OrbStates.Reverse().Select(orb =>
@@ -192,7 +199,8 @@ public sealed partial class Duel
             owner.Shield = state.Shield;
             owner.Energy = state.Energy;
             owner.Stars = state.Stars;
-            owner.Strength += state.Strength - startStrength;
+            // Ruined Helmet's extra on a temporary gain is in the working copy; everything else is native.
+            owner.Strength = working.Strength + state.Strength - startStrength;
             owner.TempStrength = working.TempStrength;
             owner.Vigor = working.Vigor;
             owner.Dexterity += state.Dexterity - startDexterity;
@@ -236,6 +244,10 @@ public sealed partial class Duel
             owner.HostedPowers.AddRange(state.HostedPowers);
             owner.Potions.Clear();
             owner.Potions.AddRange(state.Potions);
+            foreach (var used in working.UsedRelics.Concat(state.UsedRelics).Except(owner.UsedRelics).ToArray())
+                owner.UsedRelics.Add(used);
+            owner.HealthLostThisRound = state.HealthLostThisRound;
+            UpdateSkull(owner);
             if (postClash)
                 Announce();
             else
@@ -245,6 +257,7 @@ public sealed partial class Duel
                 owner.ProjectedShield = working.ProjectedShield;
                 owner.ProjectedBuffer = working.ProjectedBuffer;
                 owner.ProjectedIntangible = working.ProjectedIntangible;
+                owner.ProjectedHealthLost = working.ProjectedHealthLost;
                 owner.PlannedDamage = working.PlannedDamage;
                 owner.Planned.Clear();
                 owner.Planned.AddRange(working.Planned);
@@ -261,8 +274,13 @@ public sealed partial class Duel
             owner.StrengthDownToApply = working.StrengthDownToApply;
             owner.StrengthUpToApply = working.StrengthUpToApply;
             owner.TempStrengthDownToApply = working.TempStrengthDownToApply;
+            owner.ShrinkToApply = working.ShrinkToApply;
+            if (!hook && !dupe && card.IsAttack)
+                owner.LastAttack = card;
+            if (refills)
+                RefillEmptyHand(owner);
             if (postClash)
-                owner.OpeningView = duel.View(owner.Side);
+                owner.OpeningView = Public(duel.View(owner.Side));
             Dispose();
             return new PlayResult(true, hook ? $"{card.Name} triggered." : $"Played {card.Name}.", Events);
         }

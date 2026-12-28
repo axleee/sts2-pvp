@@ -25,7 +25,7 @@ var modeledPowers = new HashSet<string>(StringComparer.Ordinal)
 {
     "StrengthPower", "DexterityPower", "WeakPower", "VulnerablePower", "PoisonPower", "DoomPower",
     "BufferPower", "IntangiblePower", "ThornsPower", "FocusPower", "AimPower", "MasterPlannerPower", "VigorPower",
-    "DebilitatePower", "HangPower"
+    "DebilitatePower", "HangPower", "ShrinkPower"
 };
 
 if (args.Length != 4)
@@ -163,6 +163,7 @@ var powerHookAllowances = new Dictionary<string, string[]>(StringComparer.Ordina
 {
     ["HellraiserPower"] = ["BeforeAttack"], ["QuietusPower"] = ["BeforeAttack", "AfterAttack"],
     ["EncorePower"] = ["ShouldPlay"], ["VoidFormPower"] = ["BeforePowerAmountChanged"],
+    ["GigantificationPower"] = ["BeforeAttack", "AfterAttack"],
     ["ExplosiveArrowsPower"] = ["AfterArrowImpaled"], ["YahPower"] = ["AfterArrowDislodged"],
     ["NecroMasteryPower"] = ["AfterCurrentHpChanged"]
 };

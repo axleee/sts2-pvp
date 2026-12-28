@@ -42,7 +42,8 @@ To remove it, run the installer again and click **Uninstall**.
 
 ## Things to know
 
-- Some relics don't do anything in duels yet. They show up greyed out, and Blitz tries not to offer them to you.
+- Almost every relic and potion works in duels. The few that don't, like the ones that give extra turns, show up greyed out, and Blitz won't offer them to you.
+- In Blitz, you start each duel with the HP you have left from that act, so taking damage on the way there matters. If you die in the act, you fight its duel at 1 HP. HP is doubled for the act 2 duel and tripled for act 3, so the bigger decks don't end it in one hit.
 - Some cards are left out because they don't make sense in a 1v1, like co-op cards and extra turns.
 - If someone disconnects, the match is over. You can't reconnect.
 - The cards aren't rebalanced for PvP, so some matchups are going to be unfair.

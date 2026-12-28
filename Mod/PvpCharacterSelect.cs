@@ -202,7 +202,7 @@ internal sealed class PvpCharacterSelect
         try
         {
             var net = new NetHostGameService(PeerVersionInfo.LocalDefault());
-            var error = fastmp ? net.StartENetHost(33771, 2) : await net.StartSteamHost(2);
+            var error = fastmp ? net.StartENetHost(TestPort.Value, 2) : await net.StartSteamHost(2);
             if (error is { } failed)
             {
                 GD.PushWarning($"[PvP Test] Could not host a PvP lobby ({failed}); practice only.");
@@ -213,8 +213,8 @@ internal sealed class PvpCharacterSelect
             if (net.NetHost is SteamHost { LobbyId: { } lobby })
                 PvpJoin.TagLobby(lobby);
             // Before anyone joins: the join response carries it to the friend's PC.
-            screen.Lobby.SetSeed($"{(blitz ? BlitzMatch.SeedTag : SeedTag)}-{(uint)Random.Shared.Next():X8}");
-            GD.Print($"[PvP Test] Hosting a PvP lobby ({(fastmp ? "ENet 33771" : "Steam")})");
+            screen.Lobby.SetSeed($"{(blitz ? BlitzMatch.SeedTag : SeedTag)}-{TestPort.RunSeed ?? $"{(uint)Random.Shared.Next():X8}"}");
+            GD.Print($"[PvP Test] Hosting a PvP lobby ({(fastmp ? "ENet {TestPort.Value}" : "Steam")})");
             return true;
         }
         catch (Exception error)

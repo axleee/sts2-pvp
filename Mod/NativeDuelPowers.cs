@@ -47,10 +47,10 @@ internal static partial class NativeDuelExecution
         addingPower = true;
         RecordPower(__instance, decimal.ToInt32(__1));
         // The duel's TemporaryStrengthDown, Sic 'Em mark, turn marks and its
-        // Debilitate/Hang carry the whole effect, so the native power is not
+        // Debilitate/Hang/Shrink carry the whole effect, so the native power is not
         // applied to the rival during planning.
         return __instance is not (TemporaryStrengthPower or SicEmPower or DislikeYouPower or ConquerorPower or
-            OblivionPower or StranglePower or DebilitatePower or HangPower);
+            OblivionPower or StranglePower or DebilitatePower or HangPower or ShrinkPower);
     }
 
     // Temporary stat powers apply their plain stat power from BeforeApplied,
@@ -62,6 +62,14 @@ internal static partial class NativeDuelExecution
     private static bool SkipTemporaryStat(ref Task __result)
     {
         if (active.Value is null) return true;
+        __result = Task.CompletedTask;
+        return false;
+    }
+
+    // Shrink is the duel's (ApplyPower keeps it off the rival): nobody to scale down.
+    private static bool SkipUnapplied(PowerModel __instance, ref Task __result)
+    {
+        if (active.Value is null || __instance.Owner is not null) return true;
         __result = Task.CompletedTask;
         return false;
     }
@@ -163,6 +171,7 @@ internal static partial class NativeDuelExecution
             SicEmPower when amount > 0 => EffectKind.SicEm,
             DebilitatePower when amount > 0 => EffectKind.Debilitate,
             HangPower when amount > 0 => EffectKind.Hang,
+            ShrinkPower when amount > 0 => EffectKind.Shrink,
             _ => EffectKind.NativePower
         };
         if (kind != EffectKind.NativePower)

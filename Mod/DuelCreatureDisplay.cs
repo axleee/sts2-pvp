@@ -78,6 +78,7 @@ internal sealed class DuelCreatureDisplay
         SetPower<DoomPower>(attacker?.ProjectedOpponentDoom ?? view.Doom);
         SetPower<DebilitatePower>(view.Debilitate);
         SetPower<HangPower>(view.Hang);
+        SetPower<ShrinkPower>(view.Shrink);
         SetDefenses(attacker?.ProjectedOpponentBuffer ?? view.Buffer,
             attacker?.ProjectedOpponentIntangible ?? view.Intangible);
         SetPower<ThornsPower>(view.Thorns);
@@ -129,6 +130,7 @@ internal sealed class DuelCreatureDisplay
         Reduce<VulnerablePower>();
         Reduce<DebilitatePower>();
         Reduce<WeakPower>();
+        Reduce<ShrinkPower>();
         Reduce<IntangiblePower>();
     }
 
@@ -166,6 +168,7 @@ internal sealed class DuelCreatureDisplay
             case "Weak": SetPower<WeakPower>(entity.GetPowerAmount<WeakPower>() + amount); break;
             case "Vulnerable": SetPower<VulnerablePower>(entity.GetPowerAmount<VulnerablePower>() + amount); break;
             case "Poison": SetPower<PoisonPower>(entity.GetPowerAmount<PoisonPower>() + amount); break;
+            case "Shrink": SetPower<ShrinkPower>(entity.GetPowerAmount<ShrinkPower>() + amount); break;
             case "Doom": SetPower<DoomPower>(entity.GetPowerAmount<DoomPower>() + amount); break;
         }
         bar.RefreshValues();

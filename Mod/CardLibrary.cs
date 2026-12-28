@@ -9,7 +9,7 @@ namespace StsPvp;
 internal sealed class CardLibrary
 {
     private readonly Dictionary<string, CardEntry> cards;
-    private readonly Dictionary<(string Id, int Upgrades, string? Enchantment, int Amount), DuelCard> upgraded = [];
+    private readonly Dictionary<(string Id, int Upgrades, string? Enchantment, int Amount, string? State), DuelCard> upgraded = [];
     private readonly DuelCard? bomb;
     internal IReadOnlyList<CharacterModel> Characters { get; }
     internal IReadOnlyList<CardEntry> Entries { get; }
@@ -82,7 +82,10 @@ internal sealed class CardLibrary
         {
             MaxHealth = loadout.MaxHp,
             StartingHealth = loadout.Hp,
-            Deck = deck.Select(card => Card(card.Id, card.Upgrades, card.Enchantment, card.EnchantmentAmount)).ToArray(),
+            Deck = deck.Select(card => Card(card.Id, card.Upgrades, card.Enchantment, card.EnchantmentAmount, card.State)).ToArray(),
+            Relics = loadout.Relics.Where(DuelRelics.Resolved.Contains).ToArray(),
+            UsedRelics = loadout.Relics.Where((id, index) => id == DuelRelics.LizardTail &&
+                SavedState.Has(loadout.RelicState(index), nameof(MegaCrit.Sts2.Core.Models.Relics.LizardTail.WasUsed))).ToArray(),
             StartingPotions = loadout.Potions.Where(id => NativeModels.Potion(id) is not null).ToArray()
         };
         // The setup models the character's starter relic; a run that no longer has it (upgraded
@@ -103,20 +106,21 @@ internal sealed class CardLibrary
     /// values, keywords and cost follow both. An enchanted card plays natively, where the game's own
     /// card play runs the enchantment. Cached per id, level and enchantment.
     /// </summary>
-    internal DuelCard Card(string id, int upgrades, string? enchantment = null, int enchantmentAmount = 0)
+    internal DuelCard Card(string id, int upgrades, string? enchantment = null, int enchantmentAmount = 0, string? state = null)
     {
         var entry = Get(id) ?? throw new InvalidOperationException($"Unknown card {id}.");
-        if (upgrades <= 0 && enchantment is null)
+        if (upgrades <= 0 && enchantment is null && state is null)
             return entry.Card;
-        var key = (id, upgrades, enchantment, enchantmentAmount);
+        var key = (id, upgrades, enchantment, enchantmentAmount, state);
         if (upgraded.TryGetValue(key, out var known))
             return known;
-        var model = Upgraded(entry.Model, upgrades);
+        var model = Upgraded(entry.Model, upgrades, state);
         var enchanted = enchantment is not null && NativeModels.Enchant(model, enchantment, enchantmentAmount);
         if (enchantment is not null && !enchanted)
             GD.PushWarning($"[PvP Test] {id}: unknown enchantment {enchantment}; the duel card has none.");
         // No starter fallback: its fixed values are the plain card's.
-        var card = Convert(model, ReadDescription(model), null, bomb, out _).WithUpgrades(model.CurrentUpgradeLevel);
+        var card = Convert(model, ReadDescription(model), null, bomb, out _)
+            .WithUpgrades(model.CurrentUpgradeLevel).WithSavedState(state);
         if (!card.IsSupported && entry.Card.IsSupported)
             GD.PushWarning($"[PvP Test] {id}+{upgrades} converts as unsupported ({card.UnsupportedReason}); the duel plays it natively.");
         if (enchanted)
@@ -133,10 +137,11 @@ internal sealed class CardLibrary
         return card;
     }
 
-    /// <summary>A mutable copy of <paramref name="canonical"/> with up to <paramref name="upgrades"/> upgrades.</summary>
-    internal static CardModel Upgraded(CardModel canonical, int upgrades)
+    /// <summary>A mutable copy of <paramref name="canonical"/> with its saved values and up to <paramref name="upgrades"/> upgrades.</summary>
+    internal static CardModel Upgraded(CardModel canonical, int upgrades, string? state = null)
     {
         var model = canonical.IsMutable ? canonical : canonical.ToMutable();
+        SavedState.Fill(model, state);
         for (var level = 0; level < upgrades && model.IsUpgradable; level++)
         {
             model.UpgradeInternal(silent: true);
@@ -229,6 +234,7 @@ internal sealed class CardLibrary
             Exhaust = model.Type == CardType.Power || model.Keywords.Contains(CardKeyword.Exhaust),
             Sly = model.Keywords.Contains(CardKeyword.Sly),
             IsSkill = model.Type == CardType.Skill,
+            IsAttack = model.Type == CardType.Attack,
             Melodies = model.Tags.Where(tag => tag is CardTag.Wah or CardTag.Cho or CardTag.Ki)
                 .Select(tag => tag.ToString()).ToArray(),
             Retain = model.Keywords.Contains(CardKeyword.Retain),

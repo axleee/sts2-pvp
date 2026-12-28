@@ -106,6 +106,7 @@ internal static class PvpMenu
         if (testStarted)
             return;
         testStarted = true;
+        TestAudio.Silence();
         if (System.Environment.GetEnvironmentVariable("STSPVP_SWEEP") == "1")
             ArenaScreen.RunCardSweep(anchor);
         else if (System.Environment.GetEnvironmentVariable("STSPVP_SWEEP") == "loadout")

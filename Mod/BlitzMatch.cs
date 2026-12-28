@@ -93,14 +93,15 @@ internal sealed class BlitzMatch
         // Every act's boss is a duel: proceeding from the node before it leaves the run instead.
         harmony.Patch(AccessTools.DeclaredMethod(typeof(RunManager), nameof(RunManager.Proceed)),
             prefix: new HarmonyMethod(typeof(BlitzMatch), nameof(ProceedPrefix)));
-        // Dying in the run ends the act early: the duel follows at half HP (no game over).
+        // Dying in the run ends the act early: the duel follows at 1 HP (no game over).
         harmony.Patch(AccessTools.DeclaredMethod(typeof(RunManager), nameof(RunManager.OnEnded)),
             prefix: new HarmonyMethod(typeof(BlitzMatch), nameof(EndedPrefix)));
         harmony.Patch(AccessTools.DeclaredMethod(typeof(NRun), nameof(NRun.ShowGameOverScreen)),
             prefix: new HarmonyMethod(typeof(BlitzMatch), nameof(GameOverPrefix)));
         // A player who died before the boss misses its rewards (the duel's bonus relic stays).
         harmony.Patch(AccessTools.DeclaredMethod(typeof(BlitzRunModel), nameof(BlitzRunModel.TryReplaceDefaultRoomRewards)),
-            prefix: new HarmonyMethod(typeof(BlitzMatch), nameof(MissedBossRewards)));
+            prefix: new HarmonyMethod(typeof(BlitzMatch), nameof(MissedBossRewards)),
+            postfix: new HarmonyMethod(typeof(BlitzMatch), nameof(DuelCardRewards)));
         // Every card the run offers (rewards incl. Neow's, the merchant, transforms) goes through
         // FilterForRun: during a match only cards the duel supports remain (decided 2026-11-29).
         harmony.Patch(AccessTools.DeclaredMethod(typeof(CardFactory), "FilterForRun"),
@@ -113,6 +114,9 @@ internal sealed class BlitzMatch
                 prefix: new HarmonyMethod(typeof(BlitzMatch), nameof(DuelRelicsOnly)));
         harmony.Patch(AccessTools.DeclaredMethod(typeof(PotionFactory), nameof(PotionFactory.GetPotionOptions)),
             postfix: new HarmonyMethod(typeof(BlitzMatch), nameof(DuelPotionsOnly)));
+        // Ancients and events offer relics by RelicModel.IsAllowed, not through the factory.
+        harmony.Patch(AccessTools.DeclaredMethod(typeof(RelicModel), nameof(RelicModel.IsAllowed)),
+            postfix: new HarmonyMethod(typeof(BlitzMatch), nameof(AllowedInDuels)));
         // Save & Quit in the run's pause menu leaves the match (the opponent is told); it must
         // not leave the match running behind the main menu, its card filters still active.
         harmony.Patch(AccessTools.DeclaredMethod(typeof(NGame), nameof(NGame.ReturnToMainMenu)),
@@ -169,6 +173,12 @@ internal sealed class BlitzMatch
             return;
         var native = filter;
         filter = relic => native(relic) && IsDuelRelic(relic);
+    }
+
+    private static void AllowedInDuels(RelicModel __instance, ref bool __result)
+    {
+        if (__result && Current is not null && !IsDuelRelic(__instance))
+            __result = false;
     }
 
     private static void DuelPotionsOnly(ref IEnumerable<PotionModel> __result)
@@ -332,10 +342,13 @@ internal sealed class BlitzMatch
     private bool died;
     private bool deathPending;
     private bool suppressBossRewards;
+    private int duelCardRewards;
     private NetDuelPeer? peer;
     private DuelOutcome? decided;
     // This side at the end of the duel: what it changed carries back into the run.
     private PlayerView? duelResult;
+    private DuelLeftovers? leftovers;
+    internal DuelLeftovers? Leftovers => leftovers;
     private ulong decidedAt;
     private bool closingArena;
     private ArenaScreen? duelArena;
@@ -344,7 +357,7 @@ internal sealed class BlitzMatch
     private Control? overlay;
     private Label? overlayStatus;
 
-    // Tests (STSPVP_BLITZ_DUEL_HP, same on both PCs): duels at this HP, so the bots finish quickly.
+    // Tests (STSPVP_BLITZ_DUEL_HP, same on both PCs): duels as if the run's max HP were this, so the bots finish quickly.
     private static readonly int TestDuelHp =
         int.TryParse(System.Environment.GetEnvironmentVariable("STSPVP_BLITZ_DUEL_HP"), out var hp) ? hp : 0;
 
@@ -390,6 +403,17 @@ internal sealed class BlitzMatch
         return false;
     }
 
+    // Card rewards the duel earned (The Hunt's kill), as natively from that combat. Added when the
+    // rewards are built, not to the room: the game cannot save a Blitz card reward, and the room is
+    // saved on the way back into the run.
+    private static void DuelCardRewards(MegaCrit.Sts2.Core.Entities.Players.Player player, AbstractRoom room, List<Reward> rewards)
+    {
+        if (Current is not { duelCardRewards: > 0 } match || room.RoomType != RoomType.Boss)
+            return;
+        for (var count = 0; count < match.duelCardRewards; count++)
+            rewards.Add(new CardReward(BlitzRunModel.GetCardRewardOptions(player, room.RoomType), 3, player));
+    }
+
     private static bool MissedBossRewards(AbstractRoom room, ref bool __result)
     {
         if (Current is not { suppressBossRewards: true } || room.RoomType != RoomType.Boss)
@@ -410,14 +434,13 @@ internal sealed class BlitzMatch
         DuelAct = run.CurrentActIndex;
         died = runDied;
         var player = run.Players[0];
-        LocalLoadout = BlitzLoadout.From(player, runDied);
-        if (TestDuelHp > 0)
-            LocalLoadout = LocalLoadout with { MaxHp = TestDuelHp, Hp = runDied ? Math.Max(1, TestDuelHp / 2) : TestDuelHp };
+        LocalLoadout = BlitzLoadout.From(player, runDied, DuelAct, TestDuelHp);
         snapshot = RunManager.Instance.ToSave(null);
         bossCoord = run.Map.BossMapPoint.coord;
         bossEncounter = run.Act.BossEncounter.Id;
         decided = null;
         duelResult = null;
+        leftovers = null;
         closingArena = false;
         GD.Print($"[PvP Test] Blitz act {DuelAct + 1}: {(runDied ? "died in the run" : "reached the boss")}; {LocalLoadout}");
         // The duel's handlers exist before the opponent can learn that this PC arrived, so none
@@ -440,8 +463,29 @@ internal sealed class BlitzMatch
             ShowOverlay("Blitz PvP", $"{Failure ?? "The match ended."} ({Score})", finished: true);
             return;
         }
-        ShowOverlay($"Act {DuelAct + 1} duel", runDied ? "You fell in the Spire. You fight at half health." : "");
+        ShowOverlay($"Act {DuelAct + 1} duel", DuelHealthLine);
         TryStartDuel();
+    }
+
+    // What this player starts the coming duel with, and why.
+    private string DuelHealthLine
+    {
+        get
+        {
+            if (LocalLoadout is not { } mine)
+                return "";
+            var scale = BlitzRules.HealthScale(DuelAct);
+            return (died ? "You fell in the Spire, so you start at 1 HP: " : "You enter the duel with ") +
+                $"{mine.Hp}/{mine.MaxHp} HP" + (scale > 1 ? $" (act {DuelAct + 1}: {(died ? "max HP" : "HP")} x{scale})." : ".") + LeftOut(mine);
+        }
+    }
+
+    // Cards an event or relic gave that the duel cannot play (few: rewards only offer duel cards).
+    private static string LeftOut(BlitzLoadout mine)
+    {
+        mine.DuelDeck(out var dropped);
+        return dropped.Count == 0 ? "" : " Not in the duel: " + string.Join(", ", dropped.Distinct()
+            .Select(id => ModelDb.AllCards.FirstOrDefault(card => card.Id.Entry == id)?.Title ?? id)) + ".";
     }
 
     private static bool IsHostReady() => PvpMenu.ArenaHost is { } host && GodotObject.IsInstanceValid(host) && host.IsInsideTree();
@@ -452,7 +496,7 @@ internal sealed class BlitzMatch
             return;
         if (RemoteLoadout is not { } theirs || LocalLoadout is not { } mine || peer is null)
         {
-            SetOverlayStatus($"Waiting for {OpponentName} to reach the act {DuelAct + 1} boss...");
+            SetOverlayStatus($"{DuelHealthLine}\nWaiting for {OpponentName} to reach the act {DuelAct + 1} boss...");
             return;
         }
         Phase = BlitzPhase.Dueling;
@@ -480,6 +524,7 @@ internal sealed class BlitzMatch
         {
             decided = outcome;
             duelResult = arena.ViewOf(Local);
+            leftovers = arena.LeftoversOf(Local);
             decidedAt = Time.GetTicksMsec();
             shownAt = 0;
             GD.Print($"[PvP Test] Blitz act {DuelAct + 1} duel decided: {outcome}");
@@ -566,12 +611,10 @@ internal sealed class BlitzMatch
             boss.MarkPreFinished();
             if (won)
                 boss.AddExtraReward(player, new RelicReward(player));
-            // Card rewards the duel earned (The Hunt's kill), as natively from that combat.
-            for (var count = 0; count < (duelResult?.CardRewards ?? 0); count++)
-                boss.AddExtraReward(player, new CardReward(BlitzRunModel.GetCardRewardOptions(player, boss.RoomType), 3, player));
             if (carried.Length > 0)
                 GD.Print($"[PvP Test] Blitz: the duel carries back {carried}");
             suppressBossRewards = died;
+            duelCardRewards = duelResult?.CardRewards ?? 0;
             SfxCmd.Play(player.Character.CharacterTransitionSfx);
             await NGame.Instance!.Transition.FadeOut(0.8f, player.Character.CharacterSelectTransitionPath);
             HideOverlay();
@@ -596,7 +639,8 @@ internal sealed class BlitzMatch
 
     /// <summary>
     /// What the duel changed that outlasts it, applied to the run's player: max HP gained or lost
-    /// (Feed's kill, ...), with current HP moving by the same amount as a native max-HP gain does.
+    /// (Feed's kill, ...), with current HP moving by the same amount as a native max-HP gain does,
+    /// potions, relic counters and used-up relics, and cards that grow (Genetic Algorithm).
     /// Returns a description for the log ("" when nothing changed).
     /// </summary>
     private string CarryBack(MegaCrit.Sts2.Core.Entities.Players.Player player)
@@ -626,6 +670,42 @@ internal sealed class BlitzMatch
                     player.AddPotionInternal(canonical.ToMutable(), -1, silent: true);
             notes.Add($"potions [{string.Join(",", belt)}] -> [{string.Join(",", result.Potions)}]");
         }
+        if (leftovers is { } left)
+        {
+            var before = BlitzLoadout.WorkingRelics(player).ToList();
+            foreach (var (id, state) in left.Relics)
+            {
+                if (before.FirstOrDefault(relic => relic.Id.Entry == id) is not { } relic)
+                    continue;
+                before.Remove(relic);
+                if (SavedState.Full(relic) is var old && old != state)
+                {
+                    SavedState.Fill(relic, state);
+                    notes.Add($"{id} {old} -> {state}");
+                }
+                if (relic is MegaCrit.Sts2.Core.Models.Relics.LizardTail { WasUsed: false } tail && result.UsedRelics.Contains(id))
+                {
+                    tail.WasUsed = true;
+                    notes.Add($"{id} used");
+                }
+            }
+            var deck = player.Deck.Cards.Where(card => IsDuelCard(card.Id.Entry)).ToArray();
+            for (var index = 0; index < Math.Min(deck.Length, left.Deck.Count); index++)
+            {
+                var (id, state, enchantment) = left.Deck[index];
+                var card = deck[index];
+                if (card.Id.Entry != id || SavedState.Full(card) == state && (card.Enchantment?.Amount ?? 0) == enchantment)
+                    continue;
+                notes.Add($"{id} {SavedState.Full(card)} -> {state}");
+                SavedState.Fill(card, state);
+                if (card.Enchantment is not null)
+                    card.Enchantment.Amount = enchantment;
+            }
+        }
+        // The duel was this act's boss combat for relics that count combats as they end.
+        foreach (var relic in player.Relics.Where(relic => relic is MegaCrit.Sts2.Core.Models.Relics.PumpkinCandle or
+                     MegaCrit.Sts2.Core.Models.Relics.WongosMysteryTicket).ToArray())
+            _ = relic.AfterCombatEnd(null!);
         return string.Join(", ", notes);
     }
 

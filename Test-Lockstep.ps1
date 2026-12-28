@@ -3,7 +3,11 @@ param(
     [int]$Duels = 6,
     [int]$Rounds = 6,
     [int]$Seed = 1000,
-    [switch]$Headless
+    [switch]$Headless,
+    # Random Blitz loadouts (relics, potions, upgraded and enchanted decks) instead of drafts.
+    [switch]$Loadouts,
+    # A game instance of its own (2 or more), so tests can run side by side.
+    [int]$Instance = 1
 )
 
 # Lockstep determinism check: a seeded bot duel is replayed with the opposite side order and
@@ -11,6 +15,13 @@ param(
 $ErrorActionPreference = 'Stop'
 $launcher = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'launcher\PvP Test.exe')).Path
 $logName = if ($Headless) { 'game-headless.log' } else { 'game.log' }
+$copy = ''
+if ($Instance -gt 1) {
+    . (Join-Path $PSScriptRoot 'tools\Sweep.ps1')
+    Copy-Consent $Instance -Headless:($logName -like '*headless*')
+    $logName = $logName -replace '\.log$', "-$Instance.log"
+    $copy = "--instance $Instance "
+}
 $log = Join-Path $PSScriptRoot "launcher\.runtime\$logName"
 $folder = Join-Path $PSScriptRoot '.work\lockstep'
 $settings = @{
@@ -21,6 +32,7 @@ $settings = @{
     STSPVP_LOCKSTEP_ROUNDS = "$Rounds"
     STSPVP_LOCKSTEP_SEED = "$Seed"
     STSPVP_LOCKSTEP_DIR = $folder
+    STSPVP_LOCKSTEP_LOADOUTS = $(if ($Loadouts) { '1' } else { $null })
 }
 $saved = @{}
 try {
@@ -30,8 +42,8 @@ try {
     }
     $started = [DateTime]::UtcNow
     $frames = 40000 * [Math]::Max(1, $Duels)
-    $options = if ($Headless) { "--headless -- --quit-after $frames" }
-               else { "--offline -- --windowed --resolution 1280x720 --quit-after $frames" }
+    $options = if ($Headless) { "--headless $copy-- --quit-after $frames" }
+               else { "--offline $copy-- --windowed --resolution 1280x720 --quit-after $frames" }
     $game = Start-Process -FilePath $launcher -ArgumentList $options -WindowStyle Hidden -Wait -PassThru
     if ($game.ExitCode -ne 0 -or !(Test-Path -LiteralPath $log) -or
         (Get-Item -LiteralPath $log).LastWriteTimeUtc -lt $started) {

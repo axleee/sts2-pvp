@@ -34,7 +34,8 @@ public sealed partial class Duel
         var incoming = Forecast(attacker.Announced, player, attacker.PublicWeak + player.WeakToApply,
             attacker.PublicStrengthDown + player.StrengthDownToApply - player.StrengthUpToApply +
                 player.TempStrengthDownToApply,
-            player.Colossus && (attacker.PublicVulnerable > 0 || player.PlannedVulnerable), attacker.Debilitate > 0);
+            player.Colossus && (attacker.PublicVulnerable > 0 || player.PlannedVulnerable), attacker.Debilitate > 0,
+            attacker.PublicShrink + player.ShrinkToApply > 0);
         return new PlayerView(player.Setup.Name, player.Health, player.MaxHealth, player.Block,
             player.Shield, player.Energy, player.Stars, player.Weak, player.Vulnerable,
             player.Strength + player.TempStrength - player.StrengthDown, player.EffectiveDexterity, player.Poison,
@@ -66,34 +67,47 @@ public sealed partial class Duel
             CardRewards = player.CardRewards,
             Debilitate = player.Debilitate,
             Hang = player.Hang,
-            Potions = player.Potions.ToArray()
+            Potions = player.Potions.ToArray(),
+            Shrink = player.Shrink,
+            UsedRelics = player.UsedRelics.ToArray(),
+            HealthLostThisRound = player.HealthLostThisRound
         };
     }
 
     public PlayerView PublicView(PlayerSide side)
     {
         var player = Side(side);
-        var view = Outcome == DuelOutcome.InProgress ? player.OpeningView! : View(side);
-        return view with
-        {
-            Hand = Array.Empty<DuelCard>(),
-            ProjectedOpponentHealth = 0,
-            ProjectedOpponentShield = 0,
-            ProjectedOpponentVulnerable = 0,
-            ProjectedOpponentBlock = 0,
-            ProjectedOpponentPoison = 0,
-            ProjectedOpponentDoom = 0,
-            WeakAppliedThisRound = 0,
-            ProjectedOpponentBuffer = 0,
-            ProjectedOpponentIntangible = 0,
-            ProjectedRetaliationHealthLoss = 0,
-            PlannedDamage = 0,
-            PendingDiscard = 0,
-            ChoosingSlySkill = false,
-            Locked = player.Locked,
-            Forge = player.RevealedForge,
-        };
+        var view = Outcome == DuelOutcome.InProgress ? player.OpeningView! : Public(View(side));
+        return view with { Locked = player.Locked, Forge = player.RevealedForge };
     }
+
+    // What the rival may see: nothing planned, and nothing worked out from the rival's own side.
+    // The latter changes with the rival's hooks, which each PC runs in a different order, and
+    // the stored opening view is part of the checksum both PCs compare.
+    private static PlayerView Public(PlayerView view) => view with
+    {
+        Hand = Array.Empty<DuelCard>(),
+        ProjectedOpponentHealth = 0,
+        ProjectedOpponentShield = 0,
+        ProjectedOpponentVulnerable = 0,
+        ProjectedOpponentBlock = 0,
+        ProjectedOpponentPoison = 0,
+        ProjectedOpponentDoom = 0,
+        WeakAppliedThisRound = 0,
+        ProjectedOpponentBuffer = 0,
+        ProjectedOpponentIntangible = 0,
+        ProjectedRetaliationHealthLoss = 0,
+        PlannedDamage = 0,
+        PendingDiscard = 0,
+        ChoosingSlySkill = false,
+        IncomingDamage = 0,
+        IncomingHits = Array.Empty<int>(),
+        IncomingHitSources = Array.Empty<DamageSource>(),
+        IncomingPoison = 0,
+        IncomingDebuff = false,
+        OpposingThorns = 0,
+        OpposingReflect = false,
+    };
 
     /// <summary>Test-only: top up a planning player's energy and stars.</summary>
     public void SetResourcesForTesting(PlayerSide side, int energy, int stars)
@@ -108,6 +122,7 @@ public sealed partial class Duel
     {
         var player = Side(side);
         player.Health = Math.Clamp(health, 1, player.MaxHealth);
+        UpdateSkull(player);
     }
 
     /// <summary>Test-only: raise a player's max HP and HP as a Feed kill would.</summary>
@@ -117,6 +132,9 @@ public sealed partial class Duel
         player.MaxHealth += amount;
         player.Health += amount;
     }
+
+    /// <summary>Test-only: earn a bonus card reward as The Hunt's kill would.</summary>
+    public void AddCardRewardForTesting(PlayerSide side) => Side(side).CardRewards++;
 
     public bool AddToHand(PlayerSide side, DuelCard card)
     {
@@ -142,9 +160,15 @@ public sealed partial class Duel
         var card = player.Hand[handIndex];
         player.Hand.RemoveAt(handIndex);
         player.PendingDiscard = Math.Min(player.PendingDiscard - 1, player.Hand.Count);
+        player.Events.Add(new DuelEvent(DuelEventKind.Discarded, card));
         if (card.Sly && CanPlayCard(player, card, free: true) is null)
-            return ResolveCard(player, card, 1) with { Autoplayed = true };
+        {
+            var played = ResolveCard(player, card, 1) with { Autoplayed = true };
+            RefillEmptyHand(player);
+            return played;
+        }
         player.DiscardPile.Add(card);
+        RefillEmptyHand(player);
         return new PlayResult(true, "Card discarded.", Array.Empty<CombatEvent>());
     }
 
@@ -189,7 +213,35 @@ public sealed partial class Duel
         }
         player.Hand.RemoveAt(handIndex);
         var repeat = card.XCost ? energy : card.XStarCost ? stars : 1;
-        return ResolveCard(player, card, repeat);
+        var result = ResolveCard(player, card, repeat);
+        RefillEmptyHand(player);
+        return result;
+    }
+
+    /// <summary>The last Attack this side played in the round before this one (History Course), or null.</summary>
+    public DuelCard? LastRoundAttack(PlayerSide side) => Side(side).AttackLastRound;
+
+    /// <summary>
+    /// Plays a duplicate of <paramref name="card"/> for free: it resolves like the card but is in no
+    /// pile before or after (a native dupe).
+    /// </summary>
+    public PlayResult PlayDupe(PlayerSide side, DuelCard card)
+    {
+        ArgumentNullException.ThrowIfNull(card);
+        var player = Side(side);
+        if (!CanAct(player) || player.PendingDiscard > 0 || player.TransformCount > 0 || player.ChoosingSlySkill)
+            return PlayFailure("This player cannot play cards right now.");
+        if (CanPlayCard(player, card, free: true) is { } reason)
+            return PlayFailure(reason);
+        return ResolveCard(player, card, card.XCost ? player.Energy : card.XStarCost ? player.Stars : 1, dupe: true);
+    }
+
+    // Unceasing Top: a play (or discard) that leaves the hand empty draws a card.
+    private static void RefillEmptyHand(Player player)
+    {
+        if (player.Has(DuelRelics.UnceasingTop) && player.Hand.Count == 0 && player.PendingDiscard == 0 &&
+            player.TransformCount == 0 && !player.TurnFlushed && player.Health > 0 && player.CanDraw)
+            Draw(player, 1);
     }
 
     /// <summary>
@@ -251,7 +303,7 @@ public sealed partial class Duel
         return true;
     }
 
-    private PlayResult ResolveCard(Player player, DuelCard card, int repeat)
+    private PlayResult ResolveCard(Player player, DuelCard card, int repeat, bool dupe = false)
     {
         player.ProjectedDamageDealt = 0;
         var events = new List<CombatEvent>();
@@ -266,9 +318,14 @@ public sealed partial class Duel
             for (var index = 0; index < effect.Repeat * repeat; index++)
                 ApplyEffect(player, card, effect, events);
         AfterCardPlayedMarks(player, oblivion, strangle, events);
+        SpendDislikeYou(player);
         for (var index = firstOffense; index < player.Planned.Count; index++)
             player.Planned[index] = player.Planned[index] with { CardPlayStart = firstOffense, CardId = card.Id };
 
+        if (dupe)
+            return new PlayResult(true, $"Played {card.Name}.", events.AsReadOnly());
+        if (card.IsAttack)
+            player.LastAttack = card;
         if (player.MasterPlanner && card.IsSkill)
             card = card.WithSly(temporary: false);
         if (card.Exhaust)
@@ -398,7 +455,7 @@ public sealed partial class Duel
         foreach (var player in players)
         {
             if (!player.PersistentBlock && !player.KeepBlock)
-                player.Block = 0;
+                player.Block = player.Has(DuelRelics.SturdyClamp) ? Math.Min(player.Block, DuelRelics.ClampBlock) : 0;
             // Next-turn resources from native powers (Block, Stars, Osty Summon).
             player.Block += player.NextBlock;
             if (player.NextBlock > 0)
@@ -411,9 +468,16 @@ public sealed partial class Duel
             player.Shield += player.NextShield;
             player.NextShield = 0;
             player.KeepBlock = false;
+            if (Round == 1 && player.Has(DuelRelics.DiamondDiadem))
+            {
+                player.Block += DuelRelics.DiademBlock;
+                player.KeepBlock = true;
+                player.Events.Add(new DuelEvent(DuelEventKind.BlockGained, Amount: DuelRelics.DiademBlock));
+            }
+            var kept = Round > 1 && player.Has(DuelRelics.IceCream) ? player.Energy : 0;
             var bonus = roundBonus?.Invoke(player.Side, Round) ?? default;
-            player.Energy = Math.Max(0, player.Setup.EnergyPerTurn + player.MaxEnergyBonus + bonus.Energy + player.NextEnergy
-                + player.Orbs.Count(orb => orb.Kind == OrbKind.Plasma));
+            player.Energy = Math.Max(0, kept + player.Setup.EnergyPerTurn + player.MaxEnergyBonus + bonus.Energy + player.NextEnergy
+                + player.Orbs.Select((orb, index) => orb.Kind == OrbKind.Plasma ? PassiveTriggers(player, index) : 0).Sum());
             player.NextEnergy = 0;
             player.Shield += player.Setup.ShieldPerTurn;
             var draw = player.Setup.CardsPerTurn + player.HandDrawBonus + bonus.Draw + player.NextDraw;
@@ -435,7 +499,12 @@ public sealed partial class Duel
             player.VisibleThorns = player.Thorns + player.VisibleTemporaryThorns;
             player.VisibleReflect = player.PendingReflect;
             player.PendingReflect = false;
+            player.AttackLastRound = player.LastAttack;
+            player.LastAttack = null;
+            player.HealthLostThisRound = player.ProjectedHealthLost = 0;
+            UpdateSkull(player);
             player.PublicWeak = player.Weak;
+            player.PublicShrink = player.Shrink;
             player.PublicStrengthDown = player.StrengthDown;
             player.PublicVulnerable = player.Vulnerable;
             // Public with the round's opening view; the next clash's Poison ticks use it.
@@ -475,17 +544,25 @@ public sealed partial class Duel
         }
 
         foreach (var player in players)
-            player.OpeningView = View(player.Side);
+            player.OpeningView = Public(View(player.Side));
     }
+
+    // Gold-Plated Cables: the oldest orb's passive triggers once more.
+    private static int PassiveTriggers(Player player, int orb) =>
+        orb == 0 && player.Has(DuelRelics.GoldPlatedCables) ? 2 : 1;
+
+    // Infused Core: Lightning is worth 1 more.
+    private static int LightningBonus(Player player) => player.Has(DuelRelics.InfusedCore) ? 1 : 0;
 
     private void RunEndOfTurn(Player player)
     {
-        foreach (var orb in player.Orbs)
+        foreach (var orb in player.Orbs.SelectMany((orb, index) => Enumerable.Repeat(orb, PassiveTriggers(player, index))).ToArray())
         {
             switch (orb.Kind)
             {
                 case OrbKind.Lightning:
-                    QueueDamage(player, "Lightning", Math.Max(0, 3 + player.EffectiveFocus), DamageSource.Lightning);
+                    QueueDamage(player, "Lightning", Math.Max(0, 3 + LightningBonus(player) + player.EffectiveFocus),
+                        DamageSource.Lightning);
                     break;
                 case OrbKind.Frost:
                     var frost = Math.Max(0, 2 + player.EffectiveFocus);
@@ -525,7 +602,8 @@ public sealed partial class Duel
             player.KeepHandTurns--;
         // Marks on the rival that last the applier's turn (their native
         // AfterSideTurnEnd removes or decrements them).
-        player.DislikeYou = player.Oblivion = player.Strangle = 0;
+        // Dislike You stays until an arrow attack uses it (since v0.115.0).
+        player.Oblivion = player.Strangle = 0;
         player.ConquerorTurns = Math.Max(0, player.ConquerorTurns - 1);
         if (player.NoBlockTurns > 0)
             player.NoBlockTurns--;
@@ -605,7 +683,13 @@ public sealed partial class Duel
             Aim = setup.StartingAim;
             OrbSlots = setup.StartingOrbSlots;
             if (setup.StartsWithLightning)
+            {
                 Orbs.Add(new Orb(OrbKind.Lightning));
+                Events.Add(new DuelEvent(DuelEventKind.OrbChanneled) { Name = nameof(OrbKind.Lightning) });
+            }
+            Relics.AddRange(setup.Relics);
+            UsedRelics.AddRange(setup.UsedRelics);
+            KeepHandAlways = Has(DuelRelics.RunicPyramid);
             Potions.AddRange(setup.StartingPotions);
             Random = new Random(seed);
             DrawPile.AddRange(setup.Deck.Where(card => !card.Innate && !card.StartsAtBottom).Select(Instance));
@@ -642,6 +726,15 @@ public sealed partial class Duel
         public List<string> Melodies { get; } = new();
         public List<DuelPowerView> HostedPowers { get; } = new();
         public List<string> Potions { get; } = new();
+        // Relics the duel resolves itself, in the order they were obtained.
+        public List<string> Relics { get; } = new();
+        public List<string> UsedRelics { get; private set; } = new();
+        public bool Has(string relic) => Relics.Contains(relic);
+        public bool HasUnused(string relic) => Relics.Contains(relic) && !UsedRelics.Contains(relic);
+        // Draws outside the round's hand: none after No Draw, or ever with Fiddle.
+        public bool CanDraw => !NoDraw && !Has(DuelRelics.Fiddle);
+        public DuelCard? LastAttack { get; set; }
+        public DuelCard? AttackLastRound { get; set; }
         public List<DuelEvent> Events { get; private set; } = new();
         public bool TurnFlushed;
         public int HandDrawBonus, MaxEnergyBonus;
@@ -652,6 +745,7 @@ public sealed partial class Duel
             var copy = (Player)MemberwiseClone();
             copy.Planned = new List<Offense>(Planned);
             copy.RetaliationPreview = new List<int>(RetaliationPreview);
+            copy.UsedRelics = new List<string>(UsedRelics);
             // Events of a native play already fired natively; never replay them.
             copy.Events = new List<DuelEvent>();
             return copy;
@@ -669,10 +763,11 @@ public sealed partial class Duel
             NextEnergy, NextDraw, OrbSlots, Focus, Forge, Aim, Arrows, ImpaledHits,
             TempDexterity, TempFocus, NextStars, NextBlock, NextShield, KeepHandTurns, NoBlockTurns,
             PublicAccelerant, SicEmMark, PendingSummon, Gold, CardRewards,
-            Debilitate, Hang, ProjectedDebilitate, ProjectedHang, DislikeYou, ConquerorTurns, Oblivion, Strangle;
+            Debilitate, Hang, ProjectedDebilitate, ProjectedHang, DislikeYou, DislikeYouSpent, ConquerorTurns, Oblivion, Strangle,
+            Shrink, ShrinkToApply, PublicShrink, HealthLostThisRound, ProjectedHealthLost;
         public int EffectiveDexterity => Dexterity + TempDexterity;
         public int EffectiveFocus => Focus + TempFocus;
         public bool PlannedVulnerable, Colossus, PendingReflect, VisibleReflect, Locked,
-            PersistentBlock, KeepBlock, NoDraw, ChoosingSlySkill, MasterPlanner, KeepHandAlways;
+            PersistentBlock, KeepBlock, NoDraw, ChoosingSlySkill, MasterPlanner, KeepHandAlways, SkullActive;
     }
 }

@@ -13,6 +13,7 @@ internal sealed class NativeDuelPiles
 {
     private static readonly ConditionalWeakTable<Duel, NativeDuelPiles> sessions = new();
     private readonly Dictionary<long, CardModel> models = new();
+    private readonly HashSet<CardModel> claimed = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<CardModel, DuelCard> cards = new(ReferenceEqualityComparer.Instance);
 
     internal static NativeDuelPiles For(Duel match) => sessions.GetOrCreateValue(match);
@@ -26,10 +27,11 @@ internal sealed class NativeDuelPiles
             var entry = library.Get(spec.Id) ?? throw new InvalidOperationException($"Missing native card {spec.Id}.");
             card = state.CreateCard(entry.Model, owner);
             // A Blitz deck card brings its upgrades (the duel card already has their values).
-            CardLibrary.Upgraded(card, spec.Upgrades);
+            CardLibrary.Upgraded(card, spec.Upgrades, spec.SavedState);
             // And its enchantment: the game's own card play then runs it.
             if (spec.Enchantment is { } enchantment)
                 NativeModels.Enchant(card, enchantment, spec.EnchantmentAmount);
+            card.DeckVersion = DeckVersion(spec, owner);
             models.Add(spec.InstanceId, card);
         }
         else if (card.Owner != owner)
@@ -40,6 +42,21 @@ internal sealed class NativeDuelPiles
         }
         cards[card] = spec;
         return card;
+    }
+
+    // The card in the native run's deck this combat copy comes from: growth (Genetic Algorithm,
+    // Goopy) reaches it as natively, and from there the Blitz run (BlitzMatch.CarryBack). A side's
+    // first instances are its deck; equal cards are interchangeable.
+    private CardModel? DeckVersion(DuelCard spec, Player owner)
+    {
+        if ((spec.InstanceId & (1L << 40) - 1) > owner.Deck.Cards.Count)
+            return null;
+        var original = owner.Deck.Cards.FirstOrDefault(card => !claimed.Contains(card) && card.Id.Entry == spec.Id &&
+            card.CurrentUpgradeLevel == spec.Upgrades && card.Enchantment?.Id.Entry == spec.Enchantment &&
+            (card.Enchantment?.Amount ?? 0) == spec.EnchantmentAmount && SavedState.Read(card) == spec.SavedState);
+        if (original is not null)
+            claimed.Add(original);
+        return original;
     }
 
     internal IReadOnlyList<DuelCard> Export(CardPile pile, CardLibrary library, Duel duel, PlayerSide side, bool reverse = false)
@@ -56,7 +73,7 @@ internal sealed class NativeDuelPiles
                 models.Add(spec.InstanceId, model);
             }
             // Printed = the card as the deck holds it (with a Blitz deck card's upgrades).
-            var printed = library.Card(model.Id.Entry, spec.Upgrades, spec.Enchantment, spec.EnchantmentAmount);
+            var printed = library.Card(model.Id.Entry, spec.Upgrades, spec.Enchantment, spec.EnchantmentAmount, spec.SavedState);
             var cost = Math.Max(0, model.EnergyCost.GetWithModifiers(CostModifiers.All));
             var stars = Math.Max(0, model.GetStarCostWithModifiers());
             var keys = model.Keywords;

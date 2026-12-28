@@ -32,6 +32,8 @@ public static class ModEntry
             prefix: new HarmonyMethod(typeof(ModEntry), nameof(HandlePauseButton)));
         DuelCombatRoom.Install(harmony);
         NativeDuelExecution.Install(harmony);
+        TestAudio.Install(harmony);
+        TestPort.Install(harmony);
         DuelDamagePreview.Install(harmony);
         DuelCombatInput.Install(harmony);
         // A first-time tutorial popup in a duel waits for a click and only appears on profiles that

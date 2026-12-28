@@ -32,8 +32,8 @@ internal sealed partial class ArenaScreen
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
             var clash = System.Environment.GetEnvironmentVariable("STSPVP_SWEEP_CLASH") != "0";
             testSeed = int.TryParse(System.Environment.GetEnvironmentVariable("STSPVP_SWEEP_SEED"), out var seed) ? seed : 1;
-            var cards = library.Entries.Where(entry => entry.Card is { IsSupported: true, NativePlay: true } &&
-                (only is null || only.Contains(entry.Card.Id))).ToArray();
+            var cards = Shard(library.Entries.Where(entry => entry.Card is { IsSupported: true, NativePlay: true } &&
+                (only is null || only.Contains(entry.Card.Id)))).ToArray();
             var ironclad = library.Characters.First(model => model.Id.Entry == "IRONCLAD");
             var session = Open(parent, ironclad, ironclad) ?? throw new InvalidOperationException("The arena did not open.");
             await Frames(parent, 3);
@@ -92,6 +92,15 @@ internal sealed partial class ArenaScreen
             }
         }
     })).CallDeferred();
+
+    /// <summary>This game's part of a sweep split over several (STSPVP_SWEEP_SHARD "index/count").</summary>
+    private static IEnumerable<T> Shard<T>(IEnumerable<T> items)
+    {
+        var part = System.Environment.GetEnvironmentVariable("STSPVP_SWEEP_SHARD")?.Split('/');
+        if (part is not { Length: 2 } || !int.TryParse(part[0], out var index) || !int.TryParse(part[1], out var count) || count < 2)
+            return items;
+        return items.Where((_, position) => position % count == index);
+    }
 
     private sealed class SweepRow(string id)
     {

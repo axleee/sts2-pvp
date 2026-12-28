@@ -17,7 +17,11 @@ public sealed partial class Duel
             // StrengthDown is the net Strength the opponent has changed; it goes
             // negative when the opponent granted Strength. Either way it scales
             // this player's hits in this clash and every later one.
-            player.StrengthDown += rival.StrengthDownToApply - rival.StrengthUpToApply;
+            player.StrengthDown += rival.StrengthDownToApply - rival.StrengthUpToApply
+                - HelmetBonus(player, rival.StrengthUpToApply);
+            player.Shrink += rival.ShrinkToApply;
+            if (rival.ShrinkToApply > 0)
+                events.Add(new CombatEvent(player.Side, CombatEventKind.Debuff, "Shrink", rival.ShrinkToApply));
             if (rival.WeakToApply > 0)
                 events.Add(new CombatEvent(player.Side, CombatEventKind.Debuff, "Weak", rival.WeakToApply));
         }
@@ -51,11 +55,13 @@ public sealed partial class Duel
         // feedback to its triggering hit so the defender sees thorns strike back.
         foreach (var item in retaliation)
         {
-            var backlash = ApplyDamage(item.Target, "Retaliation", item.Amount, CombatEventKind.Retaliation,
-                DamageSource.Thorns);
-            events.Add(backlash);
+            var backlash = new List<CombatEvent>();
+            var struck = ApplyDamage(item.Target, "Retaliation", item.Amount, CombatEventKind.Retaliation,
+                DamageSource.Thorns, backlash);
+            DrillBlock(Opponent(item.Target), item.Target, struck, backlash);
+            events.AddRange(backlash);
             var trigger = item.ActionEvents.FindIndex(e => ReferenceEquals(e, item.Hit));
-            item.ActionEvents.Insert(trigger + 1, backlash);
+            item.ActionEvents.InsertRange(trigger + 1, backlash);
         }
         var aftermathStart = events.Count;
         foreach (var player in players)
@@ -68,6 +74,7 @@ public sealed partial class Duel
                 events.Add(new CombatEvent(player.Side, CombatEventKind.DoomExecution, "The Gambit", player.Health,
                     HealthLost: player.Health) { Source = DamageSource.Other });
                 player.Health = 0;
+                PreventDeath(player, events);
             }
         }
         foreach (var player in players)
@@ -78,7 +85,7 @@ public sealed partial class Duel
             var ticks = PoisonTicks(poison, Opponent(player).PublicAccelerant);
             for (var tick = 0; tick < ticks && player.Health > 0; tick++)
             {
-                events.Add(ApplyDamage(player, "Poison", poison - tick, CombatEventKind.Poison, DamageSource.Poison));
+                ApplyDamage(player, "Poison", poison - tick, CombatEventKind.Poison, DamageSource.Poison, events);
                 player.Poison = Math.Max(0, player.Poison - 1);
             }
 
@@ -88,6 +95,7 @@ public sealed partial class Duel
                 events.Add(new CombatEvent(player.Side, CombatEventKind.DoomExecution, "Doom", doom,
                     HealthLost: player.Health) { Source = DamageSource.Doom });
                 player.Health = 0;
+                PreventDeath(player, events);
             }
             TickStatuses(player);
             if (player.Health == 0)
@@ -158,10 +166,11 @@ public sealed partial class Duel
                 var amount = ScaleDamage(offense.Amount, offense.IsAttack, attacker.Weak > 0,
                     attacker.StrengthDown + target.TempStrengthDownToApply, target.Vulnerable > 0, colossus,
                     offense.VulnerableBonus, attacker.Debilitate > 0, target.Debilitate > 0,
-                    offense.Multiplier * (offense.HangHit && target.Hang > 0 ? target.Hang : 1));
-                var hit = ApplyDamage(target, offense.Label, amount, CombatEventKind.Hit, offense.Source)
-                    with { Pet = offense.Pet };
-                events.Add(hit);
+                    offense.Multiplier * (offense.HangHit && target.Hang > 0 ? target.Hang : 1),
+                    attacker.Shrink > 0, target.Has(DuelRelics.PaperKrane));
+                var hit = ApplyDamage(target, offense.Label, amount, CombatEventKind.Hit, offense.Source, events,
+                    pet: offense.Pet, boot: offense.IsAttack && attacker.Has(DuelRelics.TheBoot));
+                DrillBlock(attacker, target, hit, events);
                 if (offense.Pet)
                     attacker.PendingSummon += attacker.SicEmMark;
                 // A kill reward resolves only if this hit is the one that kills.
@@ -198,48 +207,126 @@ public sealed partial class Duel
                 break;
             case OffensiveKind.ForcedPoison:
                 target.Poison = Math.Max(0, target.Poison - 1);
-                events.Add(ApplyDamage(target, offense.Label, offense.Amount, CombatEventKind.Poison, DamageSource.Poison));
+                ApplyDamage(target, offense.Label, offense.Amount, CombatEventKind.Poison, DamageSource.Poison, events);
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(offense));
         }
     }
 
+    // Applies damage to a player and records it, with the relic or potion that prevented the death it caused.
     private static CombatEvent ApplyDamage(Player target, string label, int amount, CombatEventKind kind,
-        DamageSource source, bool useDefenses = true)
+        DamageSource source, List<CombatEvent> events, bool useDefenses = true, bool pet = false, bool boot = false)
     {
         var defenses = new DamageDefenses(target);
-        var hit = defenses.Take(target.Side, kind, label, amount, source, useDefenses);
+        var hit = defenses.Take(target.Side, kind, label, amount, source, useDefenses, boot) with { Pet = pet };
         target.Health = defenses.Health;
         target.Block = defenses.Block;
         target.Shield = defenses.Shield;
         target.Buffer = defenses.Buffer;
+        target.HealthLostThisRound = defenses.HealthLost;
+        events.Add(hit);
+        if (hit.HealthLost > 0)
+            PreventDeath(target, events);
         return hit;
     }
 
-    private sealed class DamageDefenses(int hp, int block, int shield, int buffer, int intangible)
+    // As natively, Fairy in a Bottle (ShouldDie) goes before Lizard Tail (ShouldDieLate). What is
+    // left of the sequence that killed still lands on the health it restores.
+    private static void PreventDeath(Player player, List<CombatEvent> events)
+    {
+        if (player.Health > 0)
+            return;
+        string saved;
+        int percent;
+        if (player.Potions.Remove(DuelRelics.FairyInABottle))
+            (saved, percent) = ("Fairy in a Bottle", 30);
+        else if (player.HasUnused(DuelRelics.LizardTail))
+        {
+            player.UsedRelics.Add(DuelRelics.LizardTail);
+            (saved, percent) = ("Lizard Tail", 50);
+        }
+        else
+            return;
+        player.Health = Math.Max(1, player.MaxHealth * percent / 100);
+        events.Add(new CombatEvent(player.Side, CombatEventKind.Revive, saved, player.Health) { HealthAfter = player.Health });
+    }
+
+    // Hand Drill: the hit that breaks the rival's Block leaves it Vulnerable.
+    private static void DrillBlock(Player breaker, Player target, CombatEvent hit, List<CombatEvent> events)
+    {
+        if (!breaker.Has(DuelRelics.HandDrill) || hit.Blocked == 0 || target.Block > 0)
+            return;
+        target.Vulnerable += DuelRelics.DrillVulnerable;
+        events.Add(new CombatEvent(target.Side, CombatEventKind.Debuff, "Vulnerable", DuelRelics.DrillVulnerable));
+    }
+
+    // Ruined Helmet: what the first Strength gain adds on top of itself.
+    private static int HelmetBonus(Player player, int gained)
+    {
+        if (gained <= 0 || !player.HasUnused(DuelRelics.RuinedHelmet))
+            return 0;
+        player.UsedRelics.Add(DuelRelics.RuinedHelmet);
+        return gained;
+    }
+
+    // Red Skull: Strength while at or below half of max HP. Called wherever a player's HP settles.
+    private static void UpdateSkull(Player player)
+    {
+        if (!player.Has(DuelRelics.RedSkull) || player.SkullActive == (player.Health * 2 <= player.MaxHealth))
+            return;
+        player.SkullActive = !player.SkullActive;
+        player.Strength += player.SkullActive
+            ? DuelRelics.SkullStrength + HelmetBonus(player, DuelRelics.SkullStrength) : -DuelRelics.SkullStrength;
+    }
+
+    private sealed class DamageDefenses(int hp, int block, int shield, int buffer, int intangible,
+        IReadOnlyList<string> relics, int healthLost)
     {
         internal int Health { get; private set; } = hp;
         internal int Block { get; private set; } = block;
         internal int Shield { get; private set; } = shield;
         internal int Buffer { get; private set; } = buffer;
+        // HP lost this round, before and after (Beating Remnant).
+        internal int HealthLost { get; private set; } = healthLost;
         internal DamageDefenses(Player player) : this(player.Health, player.Block, player.Shield,
-            player.Buffer, player.Intangible) { }
+            player.Buffer, player.Intangible, player.Relics, player.HealthLostThisRound) { }
 
+        // Native order: Intangible, Block, Osty, then what reaches the player goes through its relics,
+        // and last Buffer or the attacker's Boot. The event's amount is what was dealt after them.
         internal CombatEvent Take(PlayerSide side, CombatEventKind kind, string label, int damage,
-            DamageSource source, bool useDefenses = true)
+            DamageSource source, bool useDefenses = true, bool boot = false)
         {
+            int Booted(int amount) => boot && amount is > 0 and < DuelRelics.BootDamage ? DuelRelics.BootDamage : amount;
             var amount = intangible > 0 ? Math.Min(1, damage) : damage;
             var blocked = useDefenses ? Math.Min(Block, amount) : 0;
-            var shielded = useDefenses ? Math.Min(Shield, amount - blocked) : 0;
-            var remaining = amount - blocked - shielded;
+            var remaining = amount - blocked;
+            var shielded = 0;
+            if (useDefenses && Shield > 0 && remaining > 0)
+            {
+                remaining = Booted(remaining);
+                shielded = Math.Min(Shield, remaining);
+                remaining -= shielded;
+                if (intangible > 0)
+                    remaining = Math.Min(1, remaining);
+            }
+            foreach (var relic in relics)
+            {
+                if (relic == DuelRelics.TungstenRod)
+                    remaining = Math.Max(0, remaining - 1);
+                else if (relic == DuelRelics.BeatingRemnant)
+                    remaining = Math.Clamp(remaining, 0, Math.Max(0, DuelRelics.RemnantCap - HealthLost));
+            }
             var consumed = remaining > 0 && Buffer > 0;
+            if (!consumed)
+                remaining = Booted(remaining);
             var lost = consumed ? 0 : Math.Min(Health, remaining);
             Block -= blocked;
             Shield -= shielded;
             if (consumed) Buffer--;
             Health -= lost;
-            return new CombatEvent(side, kind, label, amount, blocked, shielded, lost)
+            HealthLost += lost;
+            return new CombatEvent(side, kind, label, blocked + shielded + remaining, blocked, shielded, lost)
                 { Source = source, BufferConsumed = consumed, HealthAfter = Health, PetKilled = shielded > 0 && Shield == 0 };
         }
     }
@@ -278,7 +365,8 @@ public sealed partial class Duel
     {
         var total = 0;
         for (var tick = 0; tick < PoisonTicks(player.Poison, accelerant); tick++)
-            total += player.Intangible > 0 ? Math.Min(1, player.Poison - tick) : player.Poison - tick;
+            total += Math.Max(0, (player.Intangible > 0 ? Math.Min(1, player.Poison - tick) : player.Poison - tick)
+                - (player.Has(DuelRelics.TungstenRod) ? 1 : 0));
         return total;
     }
 
@@ -292,6 +380,8 @@ public sealed partial class Duel
         player.TempDexterity = 0;
         player.TempFocus = 0;
         player.TempStrengthDownToApply = 0;
+        player.Shrink = Math.Max(0, player.Shrink - 1);
+        player.ShrinkToApply = 0;
         player.WeakToApply = 0;
         player.StrengthDownToApply = 0;
         player.StrengthUpToApply = 0;

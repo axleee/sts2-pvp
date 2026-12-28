@@ -44,6 +44,6 @@
 - [x] B3. Boss or death to duel and back: save and leave the run, wait, loadout exchange, duel, reload with rewards; score and match end.
 - [x] B4. Upgraded cards in the duel.
 - [x] B5. Enchantments in the duel (all 22 pass the loadout sweep).
-- [ ] B6. Relics in the duel (165 of 316 act; 38 need more duel hooks: pile changes, own HP changes, Runic Pyramid, Ice Cream, Lizard Tail, Infused Core's Lightning bonus ...).
-- [ ] B7. Potions in the duel (native bar, recorded input); relic/potion rewards limited to duel-usable ones; max HP and potions carried back.
+- [x] B6. Relics in the duel (197 of 316 act, 116 have no combat effect; exceptions: Pael's Eye, Fur Coat, Wuppy).
+- [x] B7. Potions in the duel (native bar, recorded input); relic/potion rewards limited to duel-usable ones; max HP and potions carried back.
 - [ ] B8. End-to-end bot match over ENet with real runs and a release.

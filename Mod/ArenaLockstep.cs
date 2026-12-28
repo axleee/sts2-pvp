@@ -13,7 +13,8 @@ namespace StsPvp;
 /// round in opposite orders. Per duel: session A lets a seeded bot play both sides (Player 1
 /// first) and records every input plus a state checksum at each clash; session B replays that
 /// log from the same seed with Player 2 first. The checksums must agree at every clash.
-/// STSPVP_LOCKSTEP_DUELS (default 6), STSPVP_LOCKSTEP_ROUNDS (default 6), STSPVP_LOCKSTEP_SEED.
+/// STSPVP_LOCKSTEP_DUELS (default 6), STSPVP_LOCKSTEP_ROUNDS (default 6), STSPVP_LOCKSTEP_SEED;
+/// STSPVP_LOCKSTEP_LOADOUTS=1 gives both sides random Blitz loadouts instead of drafts.
 /// </summary>
 internal sealed partial class ArenaScreen
 {
@@ -27,6 +28,45 @@ internal sealed partial class ArenaScreen
         var pick = new Random(seed * 17 + (int)side);
         var picks = offers.Select(offer => pick.Next(4) is var option && option < offer.Count ? offer[option] : null).ToArray();
         return DuelDraft.Deck(offers, picks)!;
+    }
+
+    // A seeded Blitz run for one side, as it would arrive from the other PC: the starter deck and ten
+    // cards of the character, some upgraded or enchanted; eight relics that act in duels, with
+    // counters; three potions; what an act left of the HP, scaled by act.
+    private static BlitzLoadout BotLoadout(CardLibrary library, CharacterModel character, int seed, PlayerSide side)
+    {
+        var pick = new Random(seed * 131 + (int)side);
+        T Any<T>(IReadOnlyList<T> options) => options[pick.Next(options.Count)];
+        var pool = library.DraftPool(character).Values.SelectMany(ids => ids).OrderBy(id => id, StringComparer.Ordinal).ToArray();
+        var enchantments = ModelDb.DebugEnchantments.Where(model => !model.GetType().Name.StartsWith("Deprecated") &&
+            model.GetType().Namespace?.EndsWith("Mocks") != true).OrderBy(model => model.Id.Entry, StringComparer.Ordinal).ToArray();
+        var deck = character.StartingDeck.Select(card => card.Id.Entry).Concat(Enumerable.Range(0, 10).Select(_ => Any(pool))).Select(id =>
+        {
+            var model = library.Get(id)!.Model;
+            var upgrades = model.IsUpgradable && pick.Next(3) == 0 ? 1 : 0;
+            var fitting = pick.Next(4) == 0 ? enchantments.Where(enchantment => enchantment.CanEnchant(model) &&
+                // Inky needs a target; no event offers it for other cards.
+                (enchantment.Id.Entry != "INKY" || model.TargetType is TargetType.AnyEnemy or TargetType.AllEnemies)).ToArray() : [];
+            return fitting.Length == 0 ? new BlitzCard(id, upgrades) : new BlitzCard(id, upgrades, Any(fitting).Id.Entry, 1 + pick.Next(3));
+        }).ToArray();
+        var acting = ModelDb.AllRelics.Where(relic => NativeRelicAdmission.Gap(relic.GetType()) is null &&
+                NativeRelicAdmission.ActsInCombat(relic.GetType()) && !NativeRelicAdmission.ModeledStarters.ContainsKey(relic.Id.Entry))
+            .GroupBy(relic => relic.Id.Entry).Select(group => group.First()).OrderBy(relic => relic.Id.Entry, StringComparer.Ordinal).ToList();
+        var relics = character.StartingRelics.Select(relic => (relic.Id.Entry, State: (string?)null)).ToList();
+        for (var count = 0; count < 8; count++)
+        {
+            var relic = Any(acting);
+            acting.Remove(relic);
+            var state = string.Join(';', SavedState.Full(relic).Split(';').Where(item => item.EndsWith("=0") && !item.StartsWith("Is"))
+                .Select(item => $"{item[..^2]}={pick.Next(2)}"));
+            relics.Add((relic.Id.Entry, state.Length == 0 ? null : state));
+        }
+        var potions = ModelDb.AllPotions.Where(potion => NativePotionAdmission.Usable(potion))
+            .Select(potion => potion.Id.Entry).Distinct().OrderBy(id => id, StringComparer.Ordinal).ToArray();
+        var (hp, maxHp) = BlitzRules.DuelHealth(character.StartingHp * (4 + pick.Next(7)) / 10, character.StartingHp, seed % 3, pick.Next(5) == 0);
+        var loadout = new BlitzLoadout(character.Id.Entry, maxHp, hp, deck, relics.Select(relic => relic.Item1).ToArray(),
+            [Any(potions), Any(potions), Any(potions)]) { RelicStates = relics.Select(relic => relic.State).ToArray() };
+        return BlitzLoadout.Parse(loadout.Serialize()) ?? throw new InvalidOperationException("The loadout did not survive its message.");
     }
 
     // Each player model holds a single native Osty for the whole duel (DuelActorAttachments.SetOsty);
@@ -48,6 +88,7 @@ internal sealed partial class ArenaScreen
         var duels = EnvInt("STSPVP_LOCKSTEP_DUELS", 6);
         var rounds = EnvInt("STSPVP_LOCKSTEP_ROUNDS", 6);
         var baseSeed = EnvInt("STSPVP_LOCKSTEP_SEED", 1000);
+        var loadouts = EnvInt("STSPVP_LOCKSTEP_LOADOUTS", 0) == 1;
         var folder = System.Environment.GetEnvironmentVariable("STSPVP_LOCKSTEP_DIR");
         var spawnable = library.Entries.Where(entry => entry.Card.IsSupported && !entry.Card.Unplayable &&
             DuelCardExclusions.Reason(entry.Card.Id) is null).Select(entry => entry.Card.Id).ToArray();
@@ -72,9 +113,14 @@ internal sealed partial class ArenaScreen
             DuelInputs.UseBot(seed * 7919, PlayerSide.One, PlayerSide.Two);
             var bot = new Random(seed * 31);
             var hostLink = new OnlineDuel(PlayerSide.One, new LoopbackPeer(PlayerSide.One, (arena, _) => arena.PlayBotTurn(bot, spawnable)));
-            var draftOne = BotDraft(library, one, seed, PlayerSide.One);
-            var draftTwo = BotDraft(library, two, seed, PlayerSide.Two);
-            await session.Restart(one, two, seed, PlayerSide.One, hostLink, draftOne, draftTwo);
+            var draftOne = loadouts ? [] : BotDraft(library, one, seed, PlayerSide.One);
+            var draftTwo = loadouts ? [] : BotDraft(library, two, seed, PlayerSide.Two);
+            var runOne = loadouts ? BotLoadout(library, one, seed, PlayerSide.One) : null;
+            var runTwo = loadouts ? BotLoadout(library, two, seed, PlayerSide.Two) : null;
+            if (loadouts)
+                GD.Print($"[PvP Test] LOCKSTEP {label}: P1 {runOne}; P2 {runTwo}");
+            NativePowerHost.Failures.Clear();
+            await session.Restart(one, two, seed, PlayerSide.One, hostLink, draftOne, draftTwo, runOne, runTwo);
             await session.DriveLocal(rounds, () => session.PlayBotTurn(bot, spawnable), replaying: false);
             if (!GodotObject.IsInstanceValid(session.screen) || !session.screen.IsInsideTree() || session.duel is null)
                 throw new InvalidOperationException($"The arena closed during {label} (room failure; see the log).");
@@ -88,11 +134,13 @@ internal sealed partial class ArenaScreen
             DuelInputs.Replay(PlayerSide.One, log);
             DuelInputs.Replay(PlayerSide.Two, log);
             var guestLink = new OnlineDuel(PlayerSide.Two, new LoopbackPeer(PlayerSide.Two, (arena, remote) => arena.PlayReplayTurn(remote, false)));
-            await session.Restart(one, two, seed, PlayerSide.Two, guestLink, draftOne, draftTwo);
+            await session.Restart(one, two, seed, PlayerSide.Two, guestLink, draftOne, draftTwo, runOne, runTwo);
             await session.DriveLocal(int.MaxValue, () => session.PlayReplayTurn(PlayerSide.Two, false), replaying: true);
             if (!GodotObject.IsInstanceValid(session.screen) || !session.screen.IsInsideTree() || session.duel is null)
                 throw new InvalidOperationException($"The arena closed during {label} (room failure; see the log).");
             session.RequireSingleOsty($"{label} session B");
+            if (NativePowerHost.Failures.Count > 0)
+                throw new InvalidOperationException($"Hooks failed in {label}: {string.Join(" | ", NativePowerHost.Failures.Distinct().Take(5))}");
             var actual = DuelInputs.Checkpoints.ToList();
 
             for (var clash = 0; clash < Math.Max(expected.Count, actual.Count); clash++)
@@ -117,7 +165,7 @@ internal sealed partial class ArenaScreen
             totalInputs += log.Count;
         }
         DuelInputs.Reset();
-        GD.Print($"[PvP Test] SMOKE PASS: lockstep {duels} duels, {totalRounds} clashes, {totalInputs} inputs agree in both orders");
+        GD.Print($"[PvP Test] SMOKE PASS: lockstep {duels} duels, {totalRounds} clashes, {totalInputs} inputs agree in both orders, slowest opponent turn {slowestTurnMs / 1000.0:0.0} s");
     }
 
     private static string FirstDifference(string a, string b)
@@ -264,6 +312,23 @@ internal sealed partial class ArenaScreen
                 for (var spawn = 0; spawn < 2; spawn++)
                     SpawnInput(spawnable[bot.Next(spawnable.Length)]);
                 await WaitIdle("spawning");
+            }
+            // A Blitz belt: one potion every other turn or so.
+            if (LoadoutFor(acting) is not null && attempt == 0 && bot.Next(2) == 0 &&
+                combatRoom!.LocalPlayer.Potions.FirstOrDefault(potion => NativePotionAdmission.Usable(potion) && !NativePotionAdmission.IsAutomatic(potion)) is { } drink)
+            {
+                var inputs = DuelInputs.Log.Count;
+                // Recorded at once when accepted. Applying: the bot also plays the opponent's side.
+                Applying(() =>
+                {
+                    drink.EnqueueManualUse(drink.TargetType == TargetType.AnyEnemy ? combatRoom.RivalPlayer.Creature : null);
+                    return true;
+                });
+                if (DuelInputs.Log.Count == inputs)
+                    throw new InvalidOperationException($"P{(int)acting + 1} r{round}: the potion {drink.Id.Entry} was refused. {Diagnose()}");
+                await WaitIdle($"drinking {drink.Id.Entry}");
+                if (duel != match || match.Outcome != DuelOutcome.InProgress)
+                    break;
             }
             var refused = new HashSet<CardModel>(ReferenceEqualityComparer.Instance);
             for (var play = 0; play < 6 && duel == match && match.Outcome == DuelOutcome.InProgress; play++)

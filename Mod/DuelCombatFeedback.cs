@@ -182,6 +182,13 @@ internal sealed class DuelCombatFeedback
             node.SetAnimationTrigger(CreatureAnimator.deathTrigger);
             return;
         }
+        // A death prevented (Fairy in a Bottle, Lizard Tail): the HP bar comes back up.
+        if (item.Kind == CombatEventKind.Revive)
+        {
+            VfxCmd.PlayVfx(node.VfxSpawnPosition, VfxCmd.healPath, layer);
+            if (!preview) display.SetVitals(item.HealthAfter ?? item.Amount, node.Entity.Block);
+            return;
+        }
         if (item.Kind == CombatEventKind.Block && item.Amount > 0)
         {
             NativeCombatAudio.Impact(item);

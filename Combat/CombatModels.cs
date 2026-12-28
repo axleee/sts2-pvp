@@ -40,7 +40,9 @@ public enum EffectKind
     // which doubles (at least 2) each time a Hang lands.
     Debilitate, Hang,
     // Retain the hand at every turn end (Well-Laid Plans).
-    RetainHandAlways
+    RetainHandAlways,
+    // The rival's attacks deal 30% less for this many clashes, this one included (Beetle Juice).
+    Shrink
 }
 
 public readonly record struct CardEffect(EffectKind Kind, int Amount, int Repeat = 1);
@@ -101,7 +103,8 @@ public sealed class DuelCard
             UnsupportedReason = forceNative ? null : UnsupportedReason, NativePlay = NativePlay || forceNative,
             NativeCapable = NativeCapable, TransformTarget = TransformTarget, Upgrades = Upgrades,
             Enchantment = Enchantment, EnchantmentAmount = EnchantmentAmount,
-            StartsAtBottom = StartsAtBottom, TopAfterShuffle = TopAfterShuffle
+            StartsAtBottom = StartsAtBottom, TopAfterShuffle = TopAfterShuffle, IsAttack = IsAttack,
+            NativeState = NativeState
         };
         if (temporarySly) card.beforeTemporarySly = WithoutTemporarySly;
         return card;
@@ -129,6 +132,17 @@ public sealed class DuelCard
     // carry them, and the native room's model is upgraded to match.
     private int upgrades;
     public int Upgrades { get => upgrades; init => upgrades = value; }
+
+    // What the run saved on this deck card (a grown Genetic Algorithm), for its native model.
+    private string? savedState;
+    public string? SavedState => savedState;
+
+    public DuelCard WithSavedState(string? state)
+    {
+        var card = (DuelCard)MemberwiseClone();
+        card.savedState = state;
+        return card;
+    }
 
     public DuelCard WithUpgrades(int level)
     {
@@ -170,6 +184,18 @@ public sealed class DuelCard
     public bool Sly { get => sly; init => sly = value; }
     public bool TemporarySly => beforeTemporarySly is not null;
     public bool IsSkill { get; init; }
+    public bool IsAttack { get; init; }
+    // The native model's saved state a run's deck card brings (Genetic Algorithm's grown Block), opaque
+    // to the duel; its effects already follow it.
+    private string? nativeState;
+    public string? NativeState { get => nativeState; init => nativeState = value; }
+
+    public DuelCard WithNativeState(string? state)
+    {
+        var card = (DuelCard)MemberwiseClone();
+        card.nativeState = state;
+        return card;
+    }
     internal DuelCard WithoutTemporarySly => beforeTemporarySly ?? this;
 
     // Card definitions are shared between copies. Change only this pile entry
@@ -217,6 +243,10 @@ public sealed record DuelSetup(string Name, int MaxHealth, IReadOnlyList<DuelCar
     public DuelCard? SovereignBlade { get; init; }
     // Potions the player brings (a Blitz run's belt, by native id, in slot order).
     public IReadOnlyList<string> StartingPotions { get; init; } = Array.Empty<string>();
+    // Relics whose rule the duel resolves itself (DuelRelics.Resolved), in the order they were obtained,
+    // and those of them already used up (Lizard Tail).
+    public IReadOnlyList<string> Relics { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<string> UsedRelics { get; init; } = Array.Empty<string>();
 }
 
 public sealed record PlayerView(string Character, int Health, int MaxHealth, int Block,
@@ -252,6 +282,12 @@ public sealed record PlayerView(string Character, int Health, int MaxHealth, int
     public int Debilitate { get; init; }
     public int Hang { get; init; }
     public IReadOnlyList<string> Potions { get; init; } = Array.Empty<string>();
+    // Clashes for which this player's attacks deal 30% less (Beetle Juice).
+    public int Shrink { get; init; }
+    // Once-per-duel relics already used (Lizard Tail, Ruined Helmet).
+    public IReadOnlyList<string> UsedRelics { get; init; } = Array.Empty<string>();
+    // HP lost since the round began (Beating Remnant's cap).
+    public int HealthLostThisRound { get; init; }
 }
 
 public sealed record DuelOrbView(string Kind, int Amount);
@@ -263,7 +299,9 @@ public enum DamageSource { Physical, Lightning, Glass, Dark, Poison, Doom, Thorn
 
 public enum CombatEventKind
 {
-    Hit, Block, Shield, Debuff, Resource, Retaliation, Poison, DoomExecution, Defeat, OrbChannel, OrbEvoke
+    Hit, Block, Shield, Debuff, Resource, Retaliation, Poison, DoomExecution, Defeat, OrbChannel, OrbEvoke,
+    // A death was prevented (Label: the relic or potion); Amount is the HP it left.
+    Revive
 }
 
 public sealed record CombatEvent(PlayerSide Side, CombatEventKind Kind, string Label, int Amount,
@@ -305,7 +343,11 @@ public enum DuelEventKind
     // died (Amount: the HP it lost).
     ArrowShot, PetAttacked, PetDied,
     // This player's shot arrow lodged in the rival, or its lodged arrow came back (Card: the cause).
-    ArrowImpaled, ArrowDislodged
+    ArrowImpaled, ArrowDislodged,
+    // A card was discarded from the hand during the turn (Card), not by the hand flush.
+    Discarded,
+    // This player channeled an orb (Name: the orb kind).
+    OrbChanneled
 }
 
 /// <summary>

@@ -53,6 +53,9 @@ internal sealed partial class ArenaScreen
             Require(match.Local == (host ? PlayerSide.One : PlayerSide.Two), "Wrong local side.");
             Require(run.Players[0].Character.Id.Entry == mine, $"The run plays {run.Players[0].Character.Id.Entry}.");
             CheckDuelCardRewards(run.Players[0]);
+            // Ancients and events offer only relics that work in the duel.
+            Require(!NativeModels.Relic("PAELS_EYE")!.IsAllowed(run) && NativeModels.Relic("PAPER_PHROG")!.IsAllowed(run),
+                "The match's relic offers do not follow what the duel supports.");
             await Frames(game, 120);
             Require(match.Net.IsConnected && match.Failure is null, "The match connection closed during the run.");
             if (System.Environment.GetEnvironmentVariable("STSPVP_ONLINE_SHOTS") is { Length: > 0 } runShots)
@@ -94,6 +97,8 @@ internal sealed partial class ArenaScreen
                 3600, $"the act {act + 1} run");
             await Frames(game, 30);
             var runMaxHp = state.Players[0].Creature.MaxHp;
+            // What the act left: a wounded run.
+            var runHp = Math.Max(1, runMaxHp * 3 / 4 - (role == "host" ? 0 : 7));
             var points = ((BlitzActMap)state.Map).GetMapPoints();
             if (act == deathAct)
             {
@@ -114,6 +119,7 @@ internal sealed partial class ArenaScreen
                 var rest = points.Last(point => point.PointType == MapPointType.RestSite);
                 await RunManager.Instance.EnterMapCoordDebug(rest.coord, RoomType.RestSite, MapPointType.RestSite, showTransition: false);
                 await Frames(game, 30);
+                state.Players[0].Creature.SetCurrentHpInternal(runHp);
                 RunManager.Instance.Proceed();
             }
 
@@ -128,17 +134,26 @@ internal sealed partial class ArenaScreen
             Require(cards == mine.DuelDeck(out _).Count, $"The duel deck has {cards} cards; the run's has {mine.DuelDeck(out _).Count}.");
             Require(view.MaxHealth == mine.MaxHp && view.Health == mine.Hp,
                 $"The duel starts at {view.Health}/{view.MaxHealth}; the loadout says {mine.Hp}/{mine.MaxHp}.");
-            Require(act != deathAct || mine.Hp == Math.Max(1, mine.MaxHp / 2), "A death did not halve the duel's HP.");
+            // The act's leftover HP (1 after a death), scaled by act; tests may assume another max HP.
+            var testHp = EnvInt("STSPVP_BLITZ_DUEL_HP", 0);
+            var assumedMax = testHp > 0 ? testHp : runMaxHp;
+            var assumedHp = testHp > 0 ? Math.Max(1, runHp * testHp / runMaxHp) : runHp;
+            var expectedHealth = BlitzRules.DuelHealth(assumedHp, assumedMax, act, act == deathAct);
+            Require((mine.Hp, mine.MaxHp) == expectedHealth,
+                $"The act {act + 1} duel is at {mine.Hp}/{mine.MaxHp}; a run at {runHp}/{runMaxHp} should bring {expectedHealth}.");
             CheckUpgradedDuelCards(arena, local, mine);
             // C2: in act 1 Player 1 gains 3 max HP in the duel (as from Feed), on both PCs before any
             // input; the run gets it back.
             const int maxHpBonus = 3;
             if (act == 0)
                 arena.duel!.AddMaxHealthForTesting(PlayerSide.One, maxHpBonus);
-            var expectedMaxHp = runMaxHp + (act == 0 && local == PlayerSide.One ? maxHpBonus : 0);
+            var fought = arena.duel!;
+            // And a bonus card reward (as from The Hunt), unless Player 1 is the one who died.
+            if (act == 0 && System.Environment.GetEnvironmentVariable("STSPVP_BLITZ_DEATH") != "host")
+                fought.AddCardRewardForTesting(PlayerSide.One);
             // C3-C5: the host's act 1 relic, enchanted card and potion are in the duel; it uses the
             // potion before its first play (the client replays the recorded use).
-            if (act == 0 && role == "host")
+            if (act == 0 && role == "host" && act != deathAct)
                 await UseRunItems(game, arena, local, mine);
             GD.Print($"[PvP Test] ONLINE {role}: act {act + 1} duel with {cards} cards at {view.Health}/{view.MaxHealth}");
             if (shots is { Length: > 0 })
@@ -150,6 +165,8 @@ internal sealed partial class ArenaScreen
             if (match.DuelsFought != act + 1)
                 throw new InvalidOperationException($"The act {act + 1} duel's bot failed.", drive.Exception);
             GD.Print($"[PvP Test] ONLINE {role}: act {act + 1} duel {match.LastOutcome}, score {match.Score}");
+            // The bots' own cards may change max HP as well (Brightest Flame, Feed).
+            var expectedMaxHp = runMaxHp + fought.View(local).MaxHealth - mine.MaxHp;
             if (match.Phase == BlitzPhase.Over)
             {
                 Require(match.Wins(PlayerSide.One) >= 2 || match.Wins(PlayerSide.Two) >= 2 || act == 2,
@@ -160,19 +177,40 @@ internal sealed partial class ArenaScreen
             }
 
             // Back at the boss node: its rewards (none after a death), a relic for the duel's winner.
-            await WaitFor(game, () => match.Phase == BlitzPhase.Running && RunManager.Instance.DebugOnlyGetState() is
-                { CurrentRoom: CombatRoom { IsPreFinished: true, RoomType: RoomType.Boss } } run && run.CurrentActIndex == act
-                ? run : null, 3600, "the boss node");
+            try
+            {
+                await WaitFor(game, () => match.Phase == BlitzPhase.Running && RunManager.Instance.DebugOnlyGetState() is
+                    { CurrentRoom: CombatRoom { IsPreFinished: true, RoomType: RoomType.Boss } } run && run.CurrentActIndex == act
+                    ? run : null, 3600, "the boss node");
+            }
+            catch (InvalidOperationException error)
+            {
+                var stuck = RunManager.Instance.DebugOnlyGetState();
+                throw new InvalidOperationException($"{error.Message} phase {match.Phase}, failure {match.Failure}, act {stuck?.CurrentActIndex}, " +
+                    $"room {stuck?.CurrentRoom}, prefinished {(stuck?.CurrentRoom as CombatRoom)?.IsPreFinished}, changing {RunManager.Instance.IsChangingRooms}, " +
+                    $"in transition {game.Transition.InTransition}, arena open {ArenaScreen.Active is not null}", error);
+            }
             var backPlayer = RunManager.Instance.DebugOnlyGetState()!.Players[0];
             var back = backPlayer.Creature;
             Require(back.MaxHp == expectedMaxHp, $"Back in the run at max HP {back.MaxHp}; expected {expectedMaxHp}.");
-            if (act == 0 && role == "host")
+            if (act == 0 && role == "host" && act != deathAct)
+            {
+                // The Pen Nib's count and the grown card come back as the duel left them.
+                var left = match.Leftovers ?? throw new InvalidOperationException("No duel leftovers.");
+                foreach (var (id, saved) in left.Relics)
+                    Require(backPlayer.Relics.Any(relic => relic.Id.Entry == id && SavedState.Full(relic) == saved),
+                        $"The run's {id} is not at {saved}.");
+                var runDeck = backPlayer.Deck.Cards.Where(card => BlitzMatch.IsDuelCard(card.Id.Entry)).Select(SavedState.Full).ToArray();
+                Require(runDeck.SequenceEqual(left.Deck.Select(card => card.State)), "The run's deck lost the duel's growth.");
+                GD.Print($"[PvP Test] ONLINE blitz: carried back {string.Join(" ", left.Relics.Where(relic => relic.State.Contains('=')))}");
                 Require(!backPlayer.Potions.Any(potion => potion.Id.Entry == TestPotion),
                     $"The potion used in the duel is still in the run's belt: {string.Join(",", backPlayer.Potions.Select(potion => potion.Id.Entry))}.");
+            }
             var won = match.LastOutcome == (local == PlayerSide.One ? DuelOutcome.PlayerOneWins : DuelOutcome.PlayerTwoWins);
             // Died and lost: nothing to take (the native set completes at once); otherwise the screen.
             NRewardButton[] buttons = [];
-            if (won || act != deathAct)
+            var duelCards = fought.View(local).CardRewards;
+            if (won || act != deathAct || duelCards > 0)
                 buttons = await WaitFor(game, () => RewardButtons(game) is { Length: > 0 } found ? found : null, 1800,
                     "the rewards screen");
             else
@@ -182,7 +220,8 @@ internal sealed partial class ArenaScreen
             }
             var rewards = buttons.Select(button => button.Reward!.GetType().Name).ToArray();
             Require(won == rewards.Contains(nameof(RelicReward)), $"Rewards after a {(won ? "won" : "lost")} duel: {string.Join(",", rewards)}.");
-            Require(act == deathAct ? rewards.All(name => name == nameof(RelicReward)) : rewards.Contains(nameof(CardReward)),
+            Require(rewards.Count(name => name == nameof(CardReward)) == duelCards + (act == deathAct ? 0 : 1) &&
+                (act != deathAct || rewards.All(name => name is nameof(RelicReward) or nameof(CardReward))),
                 $"Boss rewards after {(act == deathAct ? "a death" : "the boss")}: {string.Join(",", rewards)}.");
             GD.Print($"[PvP Test] ONLINE {role}: act {act + 1} rewards {string.Join(",", rewards)}");
             if (shots is { Length: > 0 })
@@ -201,6 +240,9 @@ internal sealed partial class ArenaScreen
     private static void GiveRunItems(MegaCrit.Sts2.Core.Entities.Players.Player player)
     {
         player.AddRelicInternal(NativeModels.Relic(TestRelic)!.ToMutable(), -1, silent: true);
+        var nib = NativeModels.Relic("PEN_NIB")!.ToMutable();
+        SavedState.Fill(nib, "AttacksPlayed=4");
+        player.AddRelicInternal(nib, -1, silent: true);
         player.AddPotionInternal(NativeModels.Potion(TestPotion)!.ToMutable(), -1, silent: true);
         var strike = player.Deck.Cards.First(card => card.Enchantment is null && card.Type == CardType.Attack);
         Require(NativeModels.Enchant(strike, TestEnchantment, 3), "The run's card could not be enchanted.");

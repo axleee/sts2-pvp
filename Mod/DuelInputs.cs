@@ -53,6 +53,12 @@ internal static class DuelInputs
     internal static Func<Task>? NextFrame { get; set; }
     internal static Func<string?>? Failure { get; set; }
 
+    /// <summary>
+    /// Choices of an auto-play that picks for its player (Whispering Earring): the first cards
+    /// offered, as many as allowed. Every PC picks the same, so none is recorded.
+    /// </summary>
+    internal static bool PicksFirst { get; set; }
+
     internal static Source SourceFor(PlayerSide side) => sources.GetValueOrDefault(side, Source.Live);
 
     internal static void Reset()
@@ -60,9 +66,11 @@ internal static class DuelInputs
         sources.Clear();
         pending.Clear();
         endTurnTaken.Clear();
+        finishedLogs.Clear();
         Log.Clear();
         Checkpoints.Clear();
         Bot = null;
+        PicksFirst = false;
     }
 
     internal static void UseBot(int seed, params PlayerSide[] sides)
@@ -78,7 +86,12 @@ internal static class DuelInputs
     {
         sources[side] = Source.Replay;
         pending[side] = new Queue<DuelInput>(inputs.Where(input => input.Side == side));
+        finishedLogs.Add(side);
     }
+
+    // Sides replaying a finished log: nothing more arrives. The round after its last clash can still
+    // open with a choice (Tools of the Trade), which the log cannot answer.
+    private static readonly HashSet<PlayerSide> finishedLogs = [];
 
     // The opponent's inputs arrive over the network while the duel runs.
     internal static void ReplayLive(PlayerSide side)
@@ -162,9 +175,15 @@ internal static class DuelInputs
         var (side, round) = Context?.Invoke() ?? (PlayerSide.One, 0);
         min = Math.Clamp(min, 0, candidates.Count);
         max = Math.Clamp(Math.Max(max, min), 0, candidates.Count);
+        if (PicksFirst)
+            return candidates.Take(max).ToArray();
         int[] picks;
         switch (SourceFor(side))
         {
+            case Source.Replay when finishedLogs.Contains(side) && !HasPending(side):
+            case Source.FirstPick:
+                picks = Enumerable.Range(0, Math.Max(min, Math.Min(1, max))).ToArray();
+                break;
             case Source.Replay:
                 await NextAsync(side, 3600);
                 picks = Next(side, DuelInputKind.Choice).Picks ?? [];
@@ -175,9 +194,6 @@ internal static class DuelInputs
             case Source.Bot:
                 var count = Bot!.Next(min, max + 1);
                 picks = Enumerable.Range(0, candidates.Count).OrderBy(_ => Bot.Next()).Take(count).Order().ToArray();
-                break;
-            case Source.FirstPick:
-                picks = Enumerable.Range(0, Math.Max(min, Math.Min(1, max))).ToArray();
                 break;
             default:
                 var chosen = (await ui()).ToList();

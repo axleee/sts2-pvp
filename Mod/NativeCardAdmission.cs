@@ -132,7 +132,7 @@ internal static class NativeCardAdmission
         "StrengthPower", "DexterityPower", "WeakPower", "VulnerablePower", "PoisonPower", "DoomPower",
         "BufferPower", "IntangiblePower", "ThornsPower", "FocusPower", "AimPower", "MasterPlannerPower", "VigorPower",
         // Rival debuffs the duel resolves at the clash; shown as mirrors (DuelCreatureDisplay).
-        "DebilitatePower", "HangPower"
+        "DebilitatePower", "HangPower", "ShrinkPower"
     };
 
     internal static bool IsModeledPower(PowerModel power) => modeledPowers.Contains(power.GetType().Name);
@@ -272,6 +272,8 @@ internal static class NativeCardAdmission
         ["HellraiserPower"] = ["BeforeAttack"],
         // Marks its owner's next arrow attack in a native play, removed after it.
         ["QuietusPower"] = ["BeforeAttack", "AfterAttack"],
+        // Triples its owner's next attack, which plays natively while it is up.
+        ["GigantificationPower"] = ["BeforeAttack", "AfterAttack"],
         // Its play limit: native plays check it; CheckDuelCard does for effect-path cards.
         ["EncorePower"] = ["ShouldPlay"],
         // Only hides this turn's free cards when applied (its card ends the turn).

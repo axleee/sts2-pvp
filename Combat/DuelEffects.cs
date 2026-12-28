@@ -102,11 +102,18 @@ public sealed partial class Duel
                 owner.Planned.Add(new Offense(OffensiveKind.SicEm, label, amount));
                 events.Add(new CombatEvent(target.Side, CombatEventKind.Debuff, "Sic 'Em (preview)", amount));
                 break;
+            case EffectKind.Shrink:
+                owner.ShrinkToApply += amount;
+                DebuffApplied(owner, "ShrinkPower", amount);
+                events.Add(new CombatEvent(target.Side, CombatEventKind.Debuff, "Shrink (current clash)", amount));
+                break;
             case EffectKind.Strength:
-                owner.Strength += amount;
+                owner.Strength += amount + HelmetBonus(owner, amount);
                 break;
             case EffectKind.TemporaryStrength:
+                // The turn end takes back only the plain amount, so what Ruined Helmet adds stays.
                 owner.TempStrength += amount;
+                owner.Strength += HelmetBonus(owner, amount);
                 break;
             case EffectKind.Vigor:
                 owner.Vigor += amount;
@@ -185,7 +192,7 @@ public sealed partial class Duel
                 GrantBlock(owner, label, owner.NoBlockTurns > 0 ? 0 : owner.ProjectedDamageDealt * amount, events);
                 break;
             case EffectKind.Draw:
-                if (!owner.NoDraw)
+                if (owner.CanDraw)
                     Draw(owner, amount);
                 break;
             case EffectKind.NoDraw:
@@ -249,12 +256,13 @@ public sealed partial class Duel
                 break;
             case EffectKind.Heal:
                 owner.Health = Math.Min(owner.MaxHealth, owner.Health + amount);
+                UpdateSkull(owner);
                 break;
             case EffectKind.LoseHealth:
-                var loss = ApplyDamage(owner, label, amount, CombatEventKind.Hit, DamageSource.Other, false);
-                events.Add(loss);
-                if (loss.Amount > 0)
-                    owner.Events.Add(new DuelEvent(DuelEventKind.HealthLost, card, loss.Amount));
+                var loss = ApplyDamage(owner, label, amount, CombatEventKind.Hit, DamageSource.Other, events, useDefenses: false);
+                UpdateSkull(owner);
+                if (loss.HealthLost > 0)
+                    owner.Events.Add(new DuelEvent(DuelEventKind.HealthLost, card, loss.HealthLost));
                 break;
             case EffectKind.ChannelLightning:
                 Channel(owner, OrbKind.Lightning, amount, events);
@@ -362,6 +370,13 @@ public sealed partial class Duel
             events.Add(QueueDamage(owner, "Strangle", strangle, DamageSource.Other));
     }
 
+    // Dislike You: every hit of the arrow attack that used it was raised; then it is gone.
+    private static void SpendDislikeYou(Player owner)
+    {
+        if (owner.DislikeYouSpent > 0)
+            owner.DislikeYou = owner.DislikeYouSpent = 0;
+    }
+
     private static int HostedAmount(Player player, string id) =>
         player.HostedPowers.Where(power => power.Id == id).Sum(power => power.Amount);
 
@@ -429,12 +444,17 @@ public sealed partial class Duel
         var amount = Math.Max(0, baseDamage);
         var isAttack = source == DamageSource.Physical;
         // Cruelty (hosted) raises Vulnerable's multiplier for the owner's (and its Osty's) attacks.
-        var cruelty = isAttack ? HostedAmount(owner, CrueltyPowerId) : 0;
+        // So does Paper Phrog.
+        var cruelty = !isAttack ? 0 : HostedAmount(owner, CrueltyPowerId) +
+            (owner.Has(DuelRelics.PaperPhrog) ? DuelRelics.PhrogPercent : 0);
         // Marks from the owner's own turn, fixed now: Dislike You (arrow
         // attacks), Conqueror (Sovereign Blade); a Hang hit scales when it lands.
         var multiplier = 1m;
         if (isAttack && arrow && owner.DislikeYou > 0)
+        {
             multiplier *= 1m + owner.DislikeYou / 100m;
+            owner.DislikeYouSpent = 1;
+        }
         if (isAttack && cardId == SovereignBladeId && owner.ConquerorTurns > 0)
             multiplier *= 2m;
         var hang = isAttack && cardId == HangCardId;
@@ -443,15 +463,19 @@ public sealed partial class Duel
             { Source = source, Pet = pet, VulnerableBonus = cruelty, Multiplier = multiplier, HangHit = hang });
         var preview = ScaleDamage(amount, isAttack, owner.PublicWeak > 0,
             owner.PublicStrengthDown, owner.ProjectedVulnerable > 0, false, cruelty, owner.Debilitate > 0,
-            owner.ProjectedDebilitate > 0, multiplier * (hang && owner.ProjectedHang > 0 ? owner.ProjectedHang : 1));
-        return ProjectDamage(owner, label, preview, CombatEventKind.Hit, source) with { Pet = pet };
+            owner.ProjectedDebilitate > 0, multiplier * (hang && owner.ProjectedHang > 0 ? owner.ProjectedHang : 1),
+            owner.PublicShrink > 0, target.Has(DuelRelics.PaperKrane));
+        return ProjectDamage(owner, label, preview, CombatEventKind.Hit, source,
+            isAttack && owner.Has(DuelRelics.TheBoot)) with { Pet = pet };
     }
 
-    private CombatEvent ProjectDamage(Player owner, string label, int amount, CombatEventKind kind, DamageSource source)
+    private CombatEvent ProjectDamage(Player owner, string label, int amount, CombatEventKind kind, DamageSource source,
+        bool boot = false)
     {
         var defenses = new DamageDefenses(owner.ProjectedHealth, owner.ProjectedBlock, owner.ProjectedShield,
-            owner.ProjectedBuffer, owner.ProjectedIntangible);
-        var hit = defenses.Take(Opponent(owner).Side, kind, label, amount, source);
+            owner.ProjectedBuffer, owner.ProjectedIntangible, Opponent(owner).Relics, owner.ProjectedHealthLost);
+        var hit = defenses.Take(Opponent(owner).Side, kind, label, amount, source, boot: boot);
+        owner.ProjectedHealthLost = defenses.HealthLost;
         owner.PlannedDamage += hit.Amount;
         // Fisticuffs counts damage absorbed by Block and overkill in the native card.
         owner.ProjectedDamageDealt += hit.Amount;
@@ -476,6 +500,7 @@ public sealed partial class Duel
                 Evoke(owner, oldest, events);
             }
             owner.Orbs.Add(new Orb(kind));
+            owner.Events.Add(new DuelEvent(DuelEventKind.OrbChanneled) { Name = kind.ToString() });
             events.Add(new CombatEvent(owner.Side, CombatEventKind.OrbChannel, kind.ToString(), 1));
         }
     }
@@ -488,7 +513,8 @@ public sealed partial class Duel
         switch (orb.Kind)
         {
             case OrbKind.Lightning:
-                events.Add(QueueDamage(owner, label, Math.Max(0, 8 + owner.EffectiveFocus), DamageSource.Lightning));
+                events.Add(QueueDamage(owner, label, Math.Max(0, 8 + LightningBonus(owner) + owner.EffectiveFocus),
+                    DamageSource.Lightning));
                 break;
             case OrbKind.Glass:
                 events.Add(QueueDamage(owner, label, 2 * Math.Max(0, orb.Charge + owner.EffectiveFocus), DamageSource.Glass));
@@ -506,7 +532,7 @@ public sealed partial class Duel
     }
 
     private static Incoming Forecast(IReadOnlyList<Offense> offenses, Player target,
-        int weak, int strengthDown, bool colossus, bool attackerDebilitated)
+        int weak, int strengthDown, bool colossus, bool attackerDebilitated, bool shrunk)
     {
         var vulnerable = target.PublicVulnerable;
         var debilitated = target.Debilitate;
@@ -522,7 +548,8 @@ public sealed partial class Duel
                 case OffensiveKind.Hit:
                     var damage = ScaleDamage(offense.Amount, offense.IsAttack, weak > 0,
                         strengthDown, vulnerable > 0, colossus, offense.VulnerableBonus, attackerDebilitated,
-                        debilitated > 0, offense.Multiplier * (offense.HangHit && hang > 0 ? hang : 1));
+                        debilitated > 0, offense.Multiplier * (offense.HangHit && hang > 0 ? hang : 1), shrunk,
+                        target.Has(DuelRelics.PaperKrane));
                     hits.Add(target.Intangible > 0 ? Math.Min(1, damage) : damage);
                     sources.Add(offense.Source);
                     break;
@@ -554,11 +581,17 @@ public sealed partial class Duel
 
     // Debilitate doubles what Weak (attacker) and Vulnerable (target) change, as natively.
     private static int ScaleDamage(int amount, bool attack, bool weak, int strengthDown, bool vulnerable, bool colossus,
-        int vulnerableBonus = 0, bool attackerDebilitated = false, bool targetDebilitated = false, decimal multiplier = 1m)
+        int vulnerableBonus = 0, bool attackerDebilitated = false, bool targetDebilitated = false, decimal multiplier = 1m,
+        bool shrunk = false, bool krane = false)
     {
         decimal value = attack ? Math.Max(0, amount - strengthDown) : amount;
         if (attack && weak)
-            value *= attackerDebilitated ? 0.5m : 0.75m;
+        {
+            var weakness = krane ? 0.6m : 0.75m;
+            value *= attackerDebilitated ? 2 * weakness - 1 : weakness;
+        }
+        if (attack && shrunk)
+            value *= 0.7m;
         if (attack && vulnerable)
         {
             var vulnerability = 1.5m + vulnerableBonus / 100m;

@@ -5,6 +5,7 @@ using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Cards;
 using MegaCrit.Sts2.Core.Models.Monsters;
 using MegaCrit.Sts2.Core.Models.Powers;
+using MegaCrit.Sts2.Core.Models.Relics;
 using StsPvp.Combat;
 
 namespace StsPvp;
@@ -48,6 +49,11 @@ internal static class NativePlanningSnapshot
             Forge = forge, MasterPlanner = actor.GetPowerAmount<MasterPlannerPower>() > 0,
             Orbs = orbs.Select(orb => orb.Kind).ToArray(), OrbStates = orbs, OrbSlots = piles.OrbQueue.Capacity,
             Melodies = (lost ? melodies.Distinct() : previous.Melodies.Union(melodies)).ToArray(),
+            UsedRelics = previous.UsedRelics.Union(player.Relics.Where(relic => relic is LizardTail { WasUsed: true } ||
+                relic is RuinedHelmet helmet && HelmetUsed(helmet)).Select(relic => relic.Id.Entry)).ToArray(),
+            // Beating Remnant hears every loss the duel or a native play causes this round.
+            HealthLostThisRound = player.Relics.OfType<BeatingRemnant>().FirstOrDefault() is { } remnant
+                ? decimal.ToInt32(RemnantLoss(remnant)) : previous.HealthLostThisRound,
             Potions = player.Potions.Select(potion => potion.Id.Entry).ToArray(),
             HostedPowers = actor.Powers.Where(power => !NativeCardAdmission.IsModeledPower(power))
                 .Select(power => new DuelPowerView(power.Id.Entry, power.Amount)).ToArray(),
@@ -65,6 +71,30 @@ internal static class NativePlanningSnapshot
 
     private const decimal BaseAmount = 5m;
 
+    private static readonly HarmonyLib.AccessTools.FieldRef<RuinedHelmet, bool> HelmetUsed =
+        HarmonyLib.AccessTools.FieldRefAccess<RuinedHelmet, bool>("_usedThisCombat");
+    private static readonly HarmonyLib.AccessTools.FieldRef<BeatingRemnant, decimal> RemnantLoss =
+        HarmonyLib.AccessTools.FieldRefAccess<BeatingRemnant, decimal>("_damageReceivedThisTurn");
+
+    /// <summary>
+    /// One-time effects the duel used itself (a death prevented at the clash, the first Strength):
+    /// their native copies must not act again, and a Fairy in a Bottle leaves the belt.
+    /// </summary>
+    internal static void SyncUsed(PlayerView view, DuelCombatRoom stage)
+    {
+        var player = stage.LocalPlayer;
+        foreach (var relic in player.Relics.Where(relic => view.UsedRelics.Contains(relic.Id.Entry)))
+        {
+            if (relic is LizardTail { WasUsed: false } tail)
+                tail.WasUsed = true;
+            else if (relic is RuinedHelmet helmet)
+                HelmetUsed(helmet) = true;
+        }
+        var fairies = player.Potions.Where(potion => potion.Id.Entry == DuelRelics.FairyInABottle).ToArray();
+        foreach (var fairy in fairies.Skip(view.Potions.Count(id => id == DuelRelics.FairyInABottle)))
+            player.RemoveUsedPotionInternal(fairy);
+    }
+
     /// <summary>
     /// Before a native transaction: the native creature carries the duel's HP and max HP, which
     /// the transaction's snapshot copies back. Normally the room's display already matches (Render);
@@ -78,5 +108,6 @@ internal static class NativePlanningSnapshot
             creature.SetMaxHpInternal(view.MaxHealth);
         if (creature.CurrentHp != view.Health)
             creature.SetCurrentHpInternal(Math.Max(0, view.Health));
+        SyncUsed(view, stage);
     }
 }

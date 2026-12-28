@@ -62,7 +62,7 @@ internal static class NativeChoiceAutoPick
 
     private static bool InDuel => DuelInputs.Context is not null;
 
-    private static bool Live => DuelInputs.Context?.Invoke() is var (side, _) && DuelInputs.SourceFor(side) == DuelInputs.Source.Live;
+    private static bool Live => !DuelInputs.PicksFirst && DuelInputs.Context?.Invoke() is var (side, _) && DuelInputs.SourceFor(side) == DuelInputs.Source.Live;
 
     private static async Task<IEnumerable<CardModel>> Answer(Pending choice)
     {

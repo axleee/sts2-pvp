@@ -26,7 +26,15 @@ internal sealed partial class ArenaScreen
     // Online: the opponent's room while their turn replays, out of sight.
     private readonly Control remoteSlot = new() { Name = "RemoteRoom", Visible = false, MouseFilter = Control.MouseFilterEnum.Ignore };
     private NativeBackdrop? backdrop;
-    private bool transitioning;
+    private bool busy;
+    // The duel whose turn-start effects are running. A flag of its own: a transition that ends
+    // meanwhile must not open the board to input before they are done.
+    private Duel? startingTurn;
+    private bool transitioning
+    {
+        get => busy || startingTurn is not null && startingTurn == duel;
+        set => busy = value;
+    }
 
     private ArenaScreen(Control parent, CardLibrary source, Action<bool>? closed)
     {
@@ -93,6 +101,14 @@ internal sealed partial class ArenaScreen
     /// </summary>
     internal bool ResultShown => duel is { } match && match.Outcome != DuelOutcome.InProgress && !transitioning && !remoteTurn;
     /// <summary>A side's state in the running duel (null between duels).</summary>
+    /// <summary>A side's relics and deck as the duel left them (counters, used up, grown cards).</summary>
+    internal DuelLeftovers LeftoversOf(PlayerSide player)
+    {
+        var native = GetPerspective(player).LocalPlayer;
+        return new DuelLeftovers(native.Relics.Select(relic => (relic.Id.Entry, SavedState.Full(relic))).ToArray(),
+            native.Deck.Cards.Select(card => (card.Id.Entry, SavedState.Full(card), card.Enchantment?.Amount ?? 0)).ToArray());
+    }
+
     internal PlayerView? ViewOf(PlayerSide player) => duel?.View(player);
 
     internal static ArenaScreen? Open(Control parent, CharacterModel first, CharacterModel second, Action<bool>? closed = null,
@@ -343,13 +359,13 @@ internal sealed partial class ArenaScreen
 
     // An auto-play (Mayhem, Simpleton, Stampede) runs inside the turn flow,
     // so it skips the input gate and plays free.
-    private PlayResult? Play(int index, bool auto)
+    private PlayResult? Play(int index, PlayMode mode)
     {
-        if (duel is null || !auto && !CanUseCombatInput(continuation: true))
+        if (duel is null || mode == PlayMode.Manual && !CanUseCombatInput(continuation: true))
             return null;
         var match = duel!;
         var previous = match.View(side);
-        var result = auto ? match.Play(side, index, free: true) : previous.ChoosingSlySkill ? match.GiveSkillSly(side, index) :
+        var result = mode == PlayMode.Free ? match.Play(side, index, free: true) : previous.ChoosingSlySkill ? match.GiveSkillSly(side, index) :
             previous.PendingDiscard > 0 ? match.Discard(side, index) : match.Play(side, index);
         if (!result.Success)
         {

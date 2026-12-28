@@ -239,7 +239,8 @@ internal sealed class DuelCombatRoom : IDisposable
     // starter relics. Relics the duel cannot run stay in the tray, greyed out (NativeRelicAdmission).
     internal DuelCombatRoom(CharacterModel local, CharacterModel rival, NativeBackdrop stage, string runSeed,
         IEnumerable<CardModel>? localDraft = null, IEnumerable<CardModel>? rivalDraft = null, bool replaceDecks = false,
-        IReadOnlyList<string>? localRelics = null, IReadOnlyList<string>? localPotions = null, int potionSlots = 3)
+        IReadOnlyList<string>? localRelics = null, IReadOnlyList<string>? localPotions = null, int potionSlots = 3,
+        IReadOnlyList<string?>? relicStates = null)
     {
         this.stage = stage;
         LocalPlayer = Player.CreateForNewRun(local, UnlockState.all, 1);
@@ -248,11 +249,14 @@ internal sealed class DuelCombatRoom : IDisposable
         {
             foreach (var starter in LocalPlayer.Relics.ToArray())
                 LocalPlayer.RemoveRelicInternal(starter, silent: true);
-            foreach (var id in localRelics)
-                if (NativeModels.Relic(id) is { } relic)
-                    LocalPlayer.AddRelicInternal(relic.ToMutable(), -1, silent: true);
+            for (var index = 0; index < localRelics.Count; index++)
+                if (NativeModels.Relic(localRelics[index])?.ToMutable() is { } relic)
+                {
+                    SavedState.Fill(relic, relicStates?.ElementAtOrDefault(index));
+                    LocalPlayer.AddRelicInternal(relic, -1, silent: true);
+                }
                 else
-                    GD.PushWarning($"[PvP Test] Unknown relic {id} left out of the duel.");
+                    GD.PushWarning($"[PvP Test] Unknown relic {localRelics[index]} left out of the duel.");
         }
         foreach (var relic in LocalPlayer.Relics.Where(NativeRelicAdmission.Inactive))
             relic.Status = RelicStatus.Disabled;

@@ -54,7 +54,8 @@ internal static class NativePowerHost
         "AfterCardDrawn", "AfterShuffle", "AfterCardExhausted", "AfterCardGeneratedForCombat", "AfterBlockGained",
         "AfterEnergySpent", "AfterStarsSpent", "AfterStarsGained", "AfterPowerAmountChanged", "AfterOrbEvoked",
         "AfterDamageReceived", "AfterCardDrawnEarly", "AfterArrowShot", "AfterAttack", "AfterDeath",
-        "AfterArrowImpaled", "AfterArrowDislodged", "AfterCurrentHpChanged"
+        "AfterArrowImpaled", "AfterArrowDislodged", "AfterCurrentHpChanged", "AfterCardDiscarded", "AfterOrbChanneled",
+        "AfterCardEnteredCombat"
     ];
     // Damage resolved at the clash, heard right after it (AfterClash).
     internal static readonly string[] ClashHooks = ["AfterDamageGiven", "AfterDamageReceived"];
@@ -104,6 +105,8 @@ internal static class NativePowerHost
         RelicModel relic => relic.Owner == room.LocalPlayer && NativeRelicAdmission.Listens(relic),
         CardModel card => IsListeningCard(card, room),
         EnchantmentModel enchantment => IsListeningEnchantment(enchantment, room),
+        // A native death inside a hook transaction: the Fairy answers before Lizard Tail, as natively.
+        MegaCrit.Sts2.Core.Models.Potions.FairyInABottle fairy => fairy.Owner == room.LocalPlayer,
         _ => false
     };
 
@@ -177,6 +180,7 @@ internal static class NativePowerHost
 
     // Right before the duel flushes the hand, after the turn-end-in-hand cards (as natively).
     internal static readonly string[] FlushHooks = ["BeforeFlush", "BeforeFlushLate"];
+    internal static readonly string[] AfterFlushHooks = ["AfterFlush"];
 
     internal static Task<PlayResult?> BeforeFlush(Duel duel, PlayerSide side, DuelCombatRoom room, CardLibrary library) =>
         Fire(duel, side, room, library, FlushHooks, async _ =>
@@ -187,10 +191,12 @@ internal static class NativePowerHost
     {
         var state = room.State;
         var events = Take(duel, side, room, library);
-        string[] stage = events.Count > 0 ? [.. TurnEndHooks.Skip(3), .. EventHooks] : TurnEndHooks.Skip(3).ToArray();
+        string[] stage = [.. AfterFlushHooks, .. TurnEndHooks.Skip(3), .. events.Count > 0 ? EventHooks : []];
         return Settle(events, Fire(duel, side, room, library, stage, async context =>
         {
             await Deliver(room, events, context);
+            // What the duel left in the hand was retained (Bookmark). No listener reads the flushed cards.
+            await Hook.AfterFlush(state, room.LocalPlayer, context, [], room.LocalPlayer.PlayerCombatState!.Hand.Cards.ToArray());
             await Hook.AfterSideTurnEnd(state, CombatSide.Player, state.GetCreaturesOnSide(CombatSide.Player));
         }));
     }
@@ -215,6 +221,10 @@ internal static class NativePowerHost
         {
             foreach (var item in damage)
             {
+                // A death prevented right after the hit (Fairy, Lizard Tail) was no kill.
+                var killed = item.HealthAfter == 0 && !clash.SkipWhile(other => !ReferenceEquals(other, item)).Skip(1)
+                    .TakeWhile(other => other.Side != item.Side || other.Kind == CombatEventKind.Revive)
+                    .Any(other => other.Side == item.Side);
                 var attack = item.Kind == CombatEventKind.Hit && item.Source == DamageSource.Physical;
                 var props = attack ? ValueProp.Move : item.Kind == CombatEventKind.Poison
                     ? ValueProp.Unblockable | ValueProp.Unpowered : ValueProp.Unpowered;
@@ -226,9 +236,10 @@ internal static class NativePowerHost
                     item.Pet ? dealerPlayer.Osty ?? dealerPlayer.Creature : dealerPlayer.Creature;
                 var result = new DamageResult(target, props)
                 {
-                    BlockedDamage = item.Blocked, UnblockedDamage = item.Amount - item.Blocked,
+                    BlockedDamage = item.Blocked, // Buffer absorbs what Osty left (its hits' amounts still name the full damage).
+                    UnblockedDamage = item.BufferConsumed ? item.Shielded : item.Amount - item.Blocked,
                     WasFullyBlocked = item.Blocked > 0 && item.Blocked == item.Amount,
-                    WasTargetKilled = item.HealthAfter == 0
+                    WasTargetKilled = killed
                 };
                 NativeDuelExecution.DeliveringDamage = true;
                 Task heard;
@@ -245,7 +256,17 @@ internal static class NativePowerHost
                     await Hook.AfterCurrentHpChanged(room.Run, state, shielding, -item.Shielded);
                 // An Osty used up at the clash died (Melancholy hears deaths).
                 if (item.PetKilled && (received ? own : rival).Osty is { } pet)
-                    await Hook.AfterDeath(room.Run, state, pet, null, false, 0f);
+                {
+                    // The room keeps both Ostys on the player's side (no extra target): the rival's
+                    // dies as an enemy (Gremlin Horn).
+                    var kept = pet.Side;
+                    SideField(pet) = target.Side;
+                    try
+                    {
+                        await Hook.AfterDeath(room.Run, state, pet, null, false, 0f);
+                    }
+                    finally { SideField(pet) = kept; }
+                }
             }
         }, "after the clash", postClash: true);
     }
@@ -287,6 +308,9 @@ internal static class NativePowerHost
 
     private static readonly PropertyInfo AttackerProperty =
         HarmonyLib.AccessTools.Property(typeof(AttackCommand), nameof(AttackCommand.Attacker));
+
+    private static readonly HarmonyLib.AccessTools.FieldRef<Creature, CombatSide> SideField =
+        HarmonyLib.AccessTools.FieldRefAccess<Creature, CombatSide>("<Side>k__BackingField");
 
     private sealed record NativeEvent(DuelEventKind Kind, CardModel? Card, int Amount, string? Name);
 
@@ -336,6 +360,12 @@ internal static class NativePowerHost
                 case DuelEventKind.Exhausted or DuelEventKind.EtherealExhausted:
                     history.CardExhausted(state, entry.Card!);
                     break;
+                case DuelEventKind.Discarded:
+                    history.CardDiscarded(state, entry.Card!);
+                    break;
+                case DuelEventKind.OrbChanneled when Orb(entry, player) is { } channeled:
+                    history.OrbChanneled(state, channeled);
+                    break;
                 case DuelEventKind.Generated:
                     history.CardGenerated(state, entry.Card!, player);
                     break;
@@ -353,6 +383,16 @@ internal static class NativePowerHost
                     break;
             }
         }
+    }
+
+    // A stand-in for an orb the duel channeled or evoked.
+    private static OrbModel? Orb(NativeEvent entry, MegaCrit.Sts2.Core.Entities.Players.Player owner)
+    {
+        if (ModelDb.Orbs.FirstOrDefault(orb => orb.GetType().Name == entry.Name + "Orb") is not { } template)
+            return null;
+        var orb = (OrbModel)template.MutableClone();
+        orb.Owner = owner;
+        return orb;
     }
 
     private static async Task Deliver(DuelCombatRoom room, EventBatch batch, PlayerChoiceContext context)
@@ -397,10 +437,13 @@ internal static class NativePowerHost
                     NativeDuelExecution.SetPowerOwner(debuff, room.RivalPlayer.Creature);
                     await Hook.AfterPowerAmountChanged(state, context, debuff, entry.Amount, player.Creature, null);
                     break;
-                case DuelEventKind.OrbEvoked when entry.Name is { } kind &&
-                    ModelDb.Orbs.FirstOrDefault(orb => orb.GetType().Name == kind + "Orb") is { } template:
-                    var evoked = (OrbModel)template.MutableClone();
-                    evoked.Owner = player;
+                case DuelEventKind.Discarded:
+                    await Hook.AfterCardDiscarded(state, context, entry.Card!);
+                    break;
+                case DuelEventKind.OrbChanneled when Orb(entry, player) is { } channeled:
+                    await Hook.AfterOrbChanneled(state, context, player, channeled);
+                    break;
+                case DuelEventKind.OrbEvoked when Orb(entry, player) is { } evoked:
                     await Hook.AfterOrbEvoked(context, state, evoked, [room.RivalPlayer.Creature]);
                     break;
                 case DuelEventKind.ArrowShot:

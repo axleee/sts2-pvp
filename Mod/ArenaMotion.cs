@@ -2,6 +2,7 @@ using Godot;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Powers;
+using MegaCrit.Sts2.Core.Models.Relics;
 using StsPvp.Combat;
 
 namespace StsPvp;
@@ -47,7 +48,8 @@ internal sealed partial class ArenaScreen
             perspective = new DuelCombatRoom(CharacterFor(player), CharacterFor(Other(player)), backdrop!,
                 $"PVP{(uint)matchSeed:X8}{(int)player + 1}", DraftModels(player), DraftModels(Other(player)),
                 replaceDecks: LoadoutFor(player) is not null, localRelics: LoadoutFor(player)?.Relics,
-                localPotions: LoadoutFor(player)?.Potions, potionSlots: LoadoutFor(player)?.PotionSlots ?? 3);
+                localPotions: LoadoutFor(player)?.Potions, potionSlots: LoadoutFor(player)?.PotionSlots ?? 3,
+                relicStates: LoadoutFor(player)?.RelicStates);
             perspectives.Add(player, perspective);
         }
         return perspective;
@@ -348,7 +350,31 @@ internal sealed partial class ArenaScreen
 
     // A side's turn starts when it is first shown in a round: the room is
     // synced, visible (for native choices and effects) and still unlocked.
+    // No input is taken until they are done, so every PC applies them in the same order.
     private async Task RunTurnStartHooks()
+    {
+        var match = duel;
+        startingTurn = match;
+        try
+        {
+            await StartTurn();
+        }
+        catch (Exception error)
+        {
+            // Nobody awaits the first turn: without this a failure would vanish.
+            NativePowerHost.Failures.Add($"turn start: {error.Message}");
+            GD.PrintErr($"[PvP Test] Turn start failed: {error}");
+        }
+        finally
+        {
+            if (startingTurn == match)
+                startingTurn = null;
+        }
+        if (!transitioning && duel is not null && screen.IsInsideTree() && combatRoom is not null)
+            combatRoom.Room.Ui.EndTurnButton.RefreshEnabled();
+    }
+
+    private async Task StartTurn()
     {
         var match = duel;
         if (match is null || combatRoom is null || !screen.IsInsideTree() || match.Outcome != DuelOutcome.InProgress ||
@@ -393,6 +419,69 @@ internal sealed partial class ArenaScreen
     /// </summary>
     private async Task RunAutoPlays(bool turnStart)
     {
+        if (!turnStart)
+        {
+            await RunAutoPlayPowers(turnStart: false);
+            return;
+        }
+        var match = duel;
+        var room = combatRoom;
+        await RunAutoPlayPowers(turnStart: true);
+        // Native relic order in the auto-play phase: History Course with it, Whispering Earring last.
+        async Task<bool> Ready() => match is not null && room is not null && await ChoicesMade(match, room) &&
+            match.Outcome == DuelOutcome.InProgress && !match.View(side).Locked && !NativeDuelExecution.EndTurnRequested;
+        void Report(string source, string card, PlayResult? result)
+        {
+            AutoPlays.Add($"{source}:{card}:{(result?.Success == true ? "ok" : result?.Message ?? "skipped")}");
+            GD.Print($"[PvP Test] Auto-play ({source}) {card}: {result?.Message ?? "skipped"}");
+            if (duel == match && screen.IsInsideTree())
+                Render(result is { Success: false } ? result.Message : "");
+        }
+        if (!await Ready())
+            return;
+        var relics = NativePowerHost.ListeningRelics(room!);
+        foreach (var relic in relics.OfType<HistoryCourse>())
+        {
+            if (!await Ready())
+                return;
+            if (match!.Round == 1 || match.LastRoundAttack(side) is not { } attack)
+                continue;
+            relic.Flash();
+            Report(relic.Id.Entry, attack.Id, await combatInput!.PlayDupe(attack));
+        }
+        if (match!.Round != 1)
+            return;
+        foreach (var relic in relics.OfType<WhisperingEarring>())
+        {
+            relic.Flash();
+            DuelInputs.PicksFirst = true;
+            try
+            {
+                for (var played = 0; played < WhisperingEarring.maxCardsToPlay && await Ready() &&
+                         combatInput!.FirstPlayable() is { } card; played++)
+                    Report(relic.Id.Entry, card.Id.Entry, await combatInput!.AutoPlay(card, spend: true));
+                await Ready();
+            }
+            finally
+            {
+                DuelInputs.PicksFirst = false;
+            }
+        }
+    }
+
+    // Waits for the choices an auto-played card asked for (a discard, cards to transform).
+    // False when the duel moved on meanwhile.
+    private async Task<bool> ChoicesMade(Duel match, DuelCombatRoom room)
+    {
+        bool Here() => duel == match && combatRoom == room && screen.IsInsideTree();
+        while (Here() && match.Outcome == DuelOutcome.InProgress && !match.View(side).Locked &&
+               (match.EndTurnBlocker(side) is not null || choosingCards || combatInput?.Idle != true))
+            await screen.ToSignal(screen.GetTree(), SceneTree.SignalName.ProcessFrame);
+        return Here();
+    }
+
+    private async Task RunAutoPlayPowers(bool turnStart)
+    {
         var match = duel;
         if (match is null || combatRoom is not { } room || combatInput is not { } input)
             return;
@@ -410,8 +499,8 @@ internal sealed partial class ArenaScreen
                 .Concat(match.DrawOrder(side).TakeLast(1).Where(card => card.Id == "I_AM_INVINCIBLE")).ToArray();
         foreach (var spec in selfPlays)
         {
-            if (duel != match || combatRoom != room || match.Outcome != DuelOutcome.InProgress ||
-                match.EndTurnBlocker(side) is not null)
+            if (turnStart && !await ChoicesMade(match, room) || duel != match || combatRoom != room ||
+                match.Outcome != DuelOutcome.InProgress || match.EndTurnBlocker(side) is not null)
                 return;
             var index = match.TakeForAutoPlay(side, spec.InstanceId);
             if (index < 0)
@@ -431,8 +520,8 @@ internal sealed partial class ArenaScreen
         {
             for (var count = 0; count < power.Amount; count++)
             {
-                if (duel != match || combatRoom != room || match.Outcome != DuelOutcome.InProgress ||
-                    match.EndTurnBlocker(side) is not null)
+                if (turnStart && !await ChoicesMade(match, room) || duel != match || combatRoom != room ||
+                    match.Outcome != DuelOutcome.InProgress || match.EndTurnBlocker(side) is not null)
                     return;
                 var hand = room.LocalPlayer.PlayerCombatState!.Hand;
                 CardModel? card;
@@ -473,7 +562,7 @@ internal sealed partial class ArenaScreen
         (player == PlayerSide.One ? firstLoadout : secondLoadout) is { } run
             ? run.DuelDeck(out _).Select(card =>
             {
-                var model = CardLibrary.Upgraded(library.Get(card.Id)!.Model, card.Upgrades);
+                var model = CardLibrary.Upgraded(library.Get(card.Id)!.Model, card.Upgrades, card.State);
                 if (card.Enchantment is { } enchantment)
                     NativeModels.Enchant(model, enchantment, card.EnchantmentAmount);
                 return model;

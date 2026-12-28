@@ -54,17 +54,20 @@ Blitz PvP (best of three)
   cards the duel can play; relic and potion rewards only ones that work in
   the duel (or relics that do nothing in combat).
 - Every act's boss is a duel against your friend instead: when you head to
-  the boss you wait for your friend, then you fight with your whole deck at
-  full health. Win two duels to win the match (a 1-1 goes to act 3;
+  the boss you wait for your friend, then you fight with your whole deck and
+  the HP you have left. Win two duels to win the match (a 1-1 goes to act 3;
   drawn duels can leave the match tied after it).
 - After each duel you get the act's normal boss rewards; the winner also
   gets a bonus relic. Then the next act starts.
 - If you die in your run, the rest of that act is skipped: you fight its duel
-  at half health and miss the boss rewards, then the next act starts.
+  starting at 1 HP and miss the boss rewards, then the next act starts.
 - The duel uses everything you built: deck (upgrades, enchantments), HP,
-  relics and potions. Use potions from the potion bar as usual. A few relics
-  cannot act in a duel yet: they show greyed out. Potions you use in the
-  duel are gone from your run; max HP you gain in it (Feed) stays.
+  relics and potions. Use potions from the potion bar as usual. Nearly every
+  relic works; the few that cannot (such as the ones that give extra turns)
+  show greyed out. Potions you use in the duel are gone from your run; max HP
+  you gain or lose in it stays, and so do relic counters and grown cards.
+- You start the duel with the HP the act left you. In act 2 your HP and max
+  HP are doubled for the duel, in act 3 tripled.
 - If either player leaves, the match ends.
 
 Practice

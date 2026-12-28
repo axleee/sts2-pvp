@@ -47,7 +47,8 @@ internal sealed partial class ArenaScreen
 
     private async void ShowDrawPileChoice()
     {
-        if (duel is not { } match || transitioning || choosingCards)
+        // Also while a turn starts: an auto-played card's choice belongs to that phase.
+        if (duel is not { } match || choosingCards)
             return;
         var owner = side;
         var count = match.PendingTransformCount(owner);
