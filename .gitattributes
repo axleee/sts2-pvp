@@ -1,0 +1,20 @@
+# Store and check out text as LF so editors and Windows tools agree,
+# and diffs never show whole-file line-ending changes.
+* text=auto eol=lf
+
+# Windows-only formats that need CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.sln text eol=crlf
+
+# Binaries.
+*.png binary
+*.jpg binary
+*.ico binary
+*.dll binary
+*.exe binary
+*.pdb binary
+
+# Working notes and local tool settings, left out of source archives (git archive).
+HANDOFF.md export-ignore
+.claude export-ignore

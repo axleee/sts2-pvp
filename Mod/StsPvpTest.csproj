@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>StsPvpTest</AssemblyName>
+    <RootNamespace>StsPvp</RootNamespace>
+    <Sts2GameDir Condition="'$(Sts2GameDir)' == ''">$(MSBuildProgramFiles32)\Steam\steamapps\common\Slay the Spire 2</Sts2GameDir>
+    <Sts2Assemblies>$(Sts2GameDir)\data_sts2_windows_x86_64</Sts2Assemblies>
+    <EnableNETAnalyzers>false</EnableNETAnalyzers>
+    <!-- Keep the builder's local folder out of the DLL (debug path and stack traces). -->
+    <PathMap>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..'))=stspvp</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="sts2" HintPath="$(Sts2Assemblies)\sts2.dll" Private="false" />
+    <Reference Include="GodotSharp" HintPath="$(Sts2Assemblies)\GodotSharp.dll" Private="false" />
+    <Reference Include="0Harmony" HintPath="$(Sts2Assemblies)\0Harmony.dll" Private="false" />
+    <Reference Include="Steamworks.NET" HintPath="$(Sts2Assemblies)\Steamworks.NET.dll" Private="false" />
+    <Compile Include="..\Combat\*.cs" Link="Combat\%(Filename)%(Extension)" />
+  </ItemGroup>
+  <Target Name="CheckSts2Assembly" BeforeTargets="ResolveAssemblyReferences" Condition="!Exists('$(Sts2Assemblies)\sts2.dll')">
+    <Error Text="Game assemblies not found at $(Sts2Assemblies). Pass -p:Sts2GameDir=&quot;path to Slay the Spire 2&quot;." />
+  </Target>
+</Project>

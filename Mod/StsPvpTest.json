@@ -1,0 +1,12 @@
+{
+  "id": "StsPvpTest",
+  "name": "Slay the Spire 2 PvP",
+  "author": "stspvp",
+  "description": "PvP duels and Blitz PvP matches: online over Steam, or practice duels with both sides.",
+  "version": "0.7.0",
+  "has_pck": false,
+  "has_dll": true,
+  "dependencies": [],
+  "affects_gameplay": true,
+  "min_game_version": "v0.115.0"
+}

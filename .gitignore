@@ -1,0 +1,8 @@
+.work/
+.runtime/
+bin/
+obj/
+*.exe
+*.user
+__pycache__/
+release/
